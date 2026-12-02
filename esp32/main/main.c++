@@ -41,7 +41,7 @@ export default {
         userAgent: request.headers.get("user-agent"),
       });
     }
-    return new Response("Hello, cruel world!", {
+    return new Response("Hello from ESP32!", {
       status: 200,
       headers: {
         "Content-Type": "text/plain; charset=utf-8",
@@ -181,6 +181,6 @@ extern "C" void app_main(void) {
   sServer = new workerd::esp32::EspHttpServer(serverCfg);
   ESP_ERROR_CHECK(sServer->start());
 
-  ESP_LOGI(TAG, "READY! Send GET / to receive 'Hello, cruel world!' (free heap: %lu bytes)",
+  ESP_LOGI(TAG, "READY! Send GET / to receive 'Hello from ESP32!' (free heap: %lu bytes)",
       (unsigned long)esp_get_free_heap_size());
 }

@@ -7,6 +7,9 @@
 // influenced by Node.js' implementation of the same feature.
 
 #pragma once
+#if defined(WORKERD_JS_QUICKJS) && WORKERD_JS_QUICKJS
+#include <workerd/jsg/quickjs/jsg-quickjs.h>
+#else
 
 #include <workerd/jsg/jsvalue-defs.h>
 
@@ -743,3 +746,4 @@ struct HeapSnapshotDeleter: public kj::Disposer {
 };
 
 }  // namespace workerd::jsg
+#endif  // WORKERD_JS_QUICKJS

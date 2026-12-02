@@ -5,6 +5,10 @@
 #pragma once
 // Classes to manage lifetime of workers, scripts, and isolates.
 
+#if defined(WORKERD_ESP32) && WORKERD_ESP32
+#include <workerd/esp32/esp-worker.h>
+#else
+
 #include <workerd/api/cache-context-ref.h>
 #include <workerd/api/exported-handler-ctx.h>
 #include <workerd/io/actor-cache.h>  // because we can't forward-declare ActorCache::SharedLru.
@@ -1430,3 +1434,4 @@ struct SimpleWorkerErrorReporter final: public Worker::ValidationErrorReporter {
 };
 
 }  // namespace workerd
+#endif  // WORKERD_ESP32

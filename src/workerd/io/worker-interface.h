@@ -4,6 +4,33 @@
 
 #pragma once
 
+#if defined(WORKERD_ESP32) && WORKERD_ESP32
+
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+
+namespace workerd {
+
+// Slim WorkerInterface for WORKERD_ESP32 builds (derives from kj::HttpService).
+class WorkerInterface: public kj::HttpService {
+ public:
+  kj::Promise<void> request(kj::HttpMethod method,
+      kj::StringPtr url,
+      const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& requestBody,
+      kj::HttpService::Response& response) override = 0;
+
+  kj::Promise<void> connect(kj::StringPtr host,
+      const kj::HttpHeaders& headers,
+      kj::AsyncIoStream& connection,
+      ConnectResponse& response,
+      kj::HttpConnectSettings settings) override = 0;
+};
+
+}  // namespace workerd
+
+#else
+
 #include <workerd/io/bench.capnp.h>
 #include <workerd/io/outcome.capnp.h>
 #include <workerd/io/trace.h>
@@ -385,3 +412,4 @@ class RpcWorkerInterface final: public WorkerInterface {
 };
 
 }  // namespace workerd
+#endif  // WORKERD_ESP32

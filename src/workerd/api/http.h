@@ -4,6 +4,10 @@
 
 #pragma once
 
+#if defined(WORKERD_ESP32) && WORKERD_ESP32
+#include <workerd/esp32/esp-http.h>
+#else
+
 #include "actor-call-retry.h"
 #include "basics.h"
 #include "blob.h"
@@ -1393,3 +1397,4 @@ jsg::Ref<Response> makeHttpResponse(jsg::Lock& js,
 
 // The list of http.h types that are added to worker.c++'s JSG_DECLARE_ISOLATE_TYPE
 }  // namespace workerd::api
+#endif  // WORKERD_ESP32

@@ -1,0 +1,38 @@
+menu "Workerd ESP32 Configuration"
+
+    choice WORKERD_NET_MODE
+        prompt "Network Interface"
+        default WORKERD_NET_WIFI_AP
+        help
+            Select how workerd-esp32 connects to the network.
+
+        config WORKERD_NET_WIFI_AP
+            bool "Wi-Fi SoftAP (standalone hotspot: workerd-esp32)"
+        config WORKERD_NET_WIFI_STA
+            bool "Wi-Fi Station (connect to existing Wi-Fi)"
+        config WORKERD_NET_OPENETH
+            bool "QEMU OpenEth Ethernet (for QEMU emulation)"
+            depends on ETH_USE_OPENETH
+    endchoice
+
+    config WORKERD_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "workerd-esp32"
+        depends on WORKERD_NET_WIFI_AP || WORKERD_NET_WIFI_STA
+        help
+            SSID for SoftAP or Station mode.
+
+    config WORKERD_WIFI_PASSWORD
+        string "Wi-Fi Password"
+        default ""
+        depends on WORKERD_NET_WIFI_AP || WORKERD_NET_WIFI_STA
+        help
+            Wi-Fi password (WPA2). Leave empty for open AP/network.
+
+    config WORKERD_HTTP_PORT
+        int "HTTP Server Port"
+        default 80
+        help
+            Port on which esp_http_server listens and dispatches to workerd.
+
+endmenu

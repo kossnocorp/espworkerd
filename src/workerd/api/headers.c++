@@ -1,6 +1,9 @@
 #include "headers.h"
 
+#include <workerd/util/features-config.h>
+#if WORKERD_ENABLE_SIMDUTF
 #include "simdutf.h"
+#endif
 
 #include <workerd/io/features.h>
 #include <workerd/io/io-context.h>
@@ -274,6 +277,7 @@ static_assert(HEADER_HASH_TABLE.find("AcCePt-ChArSeT"_kj) == 1);
 static_assert(std::size(COMMON_HEADER_NAMES) == (Headers::MAX_COMMON_HEADER_ID + 1));
 
 void maybeWarnIfBadHeaderString(kj::StringPtr name, kj::StringPtr str) {
+#if !defined(WORKERD_ESP32) || !WORKERD_ESP32
   KJ_IF_SOME(context, IoContext::tryCurrent()) {
     if (context.hasWarningHandler()) {
       if (!simdutf::validate_ascii(str.begin(), str.size())) {
@@ -293,6 +297,10 @@ void maybeWarnIfBadHeaderString(kj::StringPtr name, kj::StringPtr str) {
       }
     }
   }
+#else
+  (void)name;
+  (void)str;
+#endif
 }
 
 // Left- and right-trim HTTP whitespace from `value`.
@@ -766,6 +774,13 @@ jsg::Ref<Headers::ValueIterator> Headers::values(jsg::Lock& js) {
 void Headers::forEach(jsg::Lock& js,
     jsg::Function<void(kj::StringPtr, kj::StringPtr, jsg::Ref<Headers>)> callback,
     jsg::Optional<jsg::Value> thisArg) {
+#if defined(WORKERD_JS_QUICKJS) && WORKERD_JS_QUICKJS
+  KJ_IF_SOME(arg, thisArg) {
+    if (!arg.getHandle(js).isNullOrUndefined()) {
+      callback.setReceiver(kj::mv(arg));
+    }
+  }
+#else
   auto receiver = js.v8Undefined();
   KJ_IF_SOME(arg, thisArg) {
     auto handle = arg.getHandle(js);
@@ -774,6 +789,7 @@ void Headers::forEach(jsg::Lock& js,
     }
   }
   callback.setReceiver(js.v8Ref(receiver));
+#endif
 
   for (auto& entry: getDisplayedHeaders(js)) {
     callback(js, entry.value, entry.key, JSG_THIS);
@@ -807,6 +823,7 @@ void Headers::visitForMemoryInfo(jsg::MemoryTracker& tracker) const {
 // capitalization). So, it's certainly not worth it to try to keep the original capitalization
 // across serialization.
 
+#if WORKERD_ENABLE_SERIALIZATION
 void Headers::serialize(jsg::Lock& js, jsg::Serializer& serializer) {
   // We serialize as a series of key-value pairs. Each value is a length-delimited string. Each key
   // is a common header ID, or the value zero to indicate an uncommon header, which is then
@@ -884,5 +901,6 @@ jsg::Ref<Headers> Headers::deserialize(
 
   return result;
 }
+#endif  // WORKERD_ENABLE_SERIALIZATION
 
 }  // namespace workerd::api

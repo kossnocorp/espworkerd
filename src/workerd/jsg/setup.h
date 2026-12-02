@@ -3,6 +3,9 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 #pragma once
+#if defined(WORKERD_JS_QUICKJS) && WORKERD_JS_QUICKJS
+#include <workerd/jsg/quickjs/jsg-quickjs.h>
+#else
 // Public API for setting up JavaScript context. Only high-level code needs to include this file.
 
 #include "async-context.h"
@@ -1737,3 +1740,4 @@ void WeakRef<T>::destroy() {
 }
 
 }  // namespace workerd::jsg
+#endif  // WORKERD_JS_QUICKJS

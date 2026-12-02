@@ -1,0 +1,361 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+//     https://opensource.org/licenses/Apache-2.0
+
+#include <workerd/esp32/esp-http.h>
+#include <workerd/util/strings.h>
+
+#include <cstring>
+
+namespace workerd::api {
+
+namespace {
+
+kj::StringPtr defaultReasonPhrase(int status) {
+  switch (status) {
+    case 200: return "OK"_kj;
+    case 201: return "Created"_kj;
+    case 202: return "Accepted"_kj;
+    case 204: return "No Content"_kj;
+    case 206: return "Partial Content"_kj;
+    case 301: return "Moved Permanently"_kj;
+    case 302: return "Found"_kj;
+    case 303: return "See Other"_kj;
+    case 304: return "Not Modified"_kj;
+    case 307: return "Temporary Redirect"_kj;
+    case 308: return "Permanent Redirect"_kj;
+    case 400: return "Bad Request"_kj;
+    case 401: return "Unauthorized"_kj;
+    case 403: return "Forbidden"_kj;
+    case 404: return "Not Found"_kj;
+    case 405: return "Method Not Allowed"_kj;
+    case 408: return "Request Timeout"_kj;
+    case 409: return "Conflict"_kj;
+    case 413: return "Payload Too Large"_kj;
+    case 415: return "Unsupported Media Type"_kj;
+    case 429: return "Too Many Requests"_kj;
+    case 500: return "Internal Server Error"_kj;
+    case 501: return "Not Implemented"_kj;
+    case 502: return "Bad Gateway"_kj;
+    case 503: return "Service Unavailable"_kj;
+    case 504: return "Gateway Timeout"_kj;
+    default: return "OK"_kj;
+  }
+}
+
+bool isNullBodyStatus(int status) {
+  return status == 101 || status == 204 || status == 205 || status == 304;
+}
+
+kj::HttpMethod parseMethodOrThrow(kj::StringPtr methodStr) {
+  auto upper = toUpper(methodStr);
+  KJ_IF_SOME(parsed, kj::tryParseHttpMethod(upper)) {
+    return parsed;
+  }
+  JSG_FAIL_REQUIRE(TypeError, "Invalid HTTP method: ", methodStr);
+}
+
+}  // namespace
+
+// -----------------------------------------------------------------------------
+// Body
+// -----------------------------------------------------------------------------
+
+Body::ExtractedBody Body::extractBody(jsg::Lock& js, Initializer init) {
+  KJ_SWITCH_ONEOF(init) {
+    KJ_CASE_ONEOF(str, kj::String) {
+      auto bytes = kj::heapArray<kj::byte>(str.size());
+      if (str.size() > 0) {
+        std::memcpy(bytes.begin(), str.begin(), str.size());
+      }
+      return ExtractedBody{kj::mv(bytes), kj::str("text/plain;charset=UTF-8")};
+    }
+    KJ_CASE_ONEOF(arr, kj::Array<kj::byte>) {
+      return ExtractedBody{kj::mv(arr), kj::none};
+    }
+  }
+  KJ_UNREACHABLE;
+}
+
+Body::Body(kj::Maybe<ExtractedBody> body, Headers& headers) {
+  KJ_IF_SOME(b, body) {
+    KJ_IF_SOME(ct, b.contentType) {
+      if (!headers.hasCommon(capnp::CommonHeaderName::CONTENT_TYPE)) {
+        headers.setCommon(capnp::CommonHeaderName::CONTENT_TYPE, kj::mv(ct));
+      }
+    }
+    bodyBytes = kj::mv(b.bytes);
+  }
+}
+
+kj::Maybe<Body::ExtractedBody> Body::cloneBody() const {
+  KJ_IF_SOME(b, bodyBytes) {
+    auto copy = kj::heapArray<kj::byte>(b.size());
+    if (b.size() > 0) {
+      std::memcpy(copy.begin(), b.begin(), b.size());
+    }
+    return ExtractedBody{kj::mv(copy), kj::none};
+  }
+  return kj::none;
+}
+
+kj::Array<kj::byte> Body::consumeBody(jsg::Lock& js) {
+  JSG_REQUIRE(!bodyUsed, TypeError, "Can't read from request/response body more than once.");
+  bodyUsed = true;
+  KJ_IF_SOME(b, bodyBytes) {
+    auto out = kj::mv(b);
+    bodyBytes = kj::none;
+    return out;
+  }
+  return kj::heapArray<kj::byte>(0);
+}
+
+jsg::Promise<kj::String> Body::text(jsg::Lock& js) {
+  auto data = consumeBody(js);
+  auto str = kj::heapString(reinterpret_cast<const char*>(data.begin()), data.size());
+  return js.resolvedPromise<kj::String>(kj::mv(str));
+}
+
+jsg::Promise<jsg::JsValue> Body::json(jsg::Lock& js) {
+  auto data = consumeBody(js);
+  kj::StringPtr ptr(reinterpret_cast<const char*>(data.begin()), data.size());
+  auto val = js.jsonParse(ptr);
+  return js.resolvedPromise<jsg::JsValue>(kj::mv(val));
+}
+
+jsg::Promise<jsg::JsValue> Body::arrayBuffer(jsg::Lock& js) {
+  auto data = consumeBody(js);
+  return js.resolvedPromise<jsg::JsValue>(js.arrayBuffer(data.asPtr()));
+}
+
+jsg::Promise<jsg::JsValue> Body::bytes(jsg::Lock& js) {
+  auto data = consumeBody(js);
+  return js.resolvedPromise<jsg::JsValue>(js.uint8Array(data.asPtr()));
+}
+
+// -----------------------------------------------------------------------------
+// Request
+// -----------------------------------------------------------------------------
+
+Request::Request(jsg::Lock& js,
+    kj::HttpMethod method,
+    kj::StringPtr url,
+    jsg::Ref<Headers> headers,
+    kj::Maybe<Body::ExtractedBody> body)
+    : Body(kj::mv(body), *headers),
+      method(method),
+      url(kj::str(url)),
+      headers(kj::mv(headers)) {}
+
+jsg::Ref<Request> Request::constructor(
+    jsg::Lock& js, Info input, jsg::Optional<Initializer> init) {
+  kj::HttpMethod method = kj::HttpMethod::GET;
+  kj::String url;
+  jsg::Ref<Headers> headers = js.alloc<Headers>();
+  kj::Maybe<Body::ExtractedBody> body = kj::none;
+
+  KJ_SWITCH_ONEOF(input) {
+    KJ_CASE_ONEOF(str, kj::String) {
+      url = kj::mv(str);
+    }
+    KJ_CASE_ONEOF(req, jsg::Ref<Request>) {
+      method = req->method;
+      url = kj::str(req->url);
+      headers = req->headers->clone(js);
+      body = req->cloneBody();
+    }
+  }
+
+  KJ_IF_SOME(i, init) {
+    KJ_SWITCH_ONEOF(i) {
+      KJ_CASE_ONEOF(dict, InitializerDict) {
+        KJ_IF_SOME(m, dict.method) {
+          method = parseMethodOrThrow(m);
+        }
+        KJ_IF_SOME(h, dict.headers) {
+          headers = Headers::constructor(js, kj::mv(h));
+        }
+        KJ_IF_SOME(bOpt, dict.body) {
+          KJ_IF_SOME(b, bOpt) {
+            JSG_REQUIRE(method != kj::HttpMethod::GET && method != kj::HttpMethod::HEAD,
+                TypeError, "Request with GET/HEAD method cannot have body.");
+            body = Body::extractBody(js, kj::mv(b));
+          } else {
+            body = kj::none;
+          }
+        }
+      }
+      KJ_CASE_ONEOF(req, jsg::Ref<Request>) {
+        method = req->method;
+        headers = req->headers->clone(js);
+        body = req->cloneBody();
+      }
+    }
+  }
+
+  return js.alloc<Request>(js, method, url, kj::mv(headers), kj::mv(body));
+}
+
+jsg::Ref<Request> Request::clone(jsg::Lock& js) {
+  JSG_REQUIRE(!bodyUsed, TypeError, "Cannot clone a Request whose body has already been used.");
+  return js.alloc<Request>(js, method, url, headers->clone(js), cloneBody());
+}
+
+kj::ArrayPtr<const char> Request::getMethod() {
+  return kj::toCharSequence(method);
+}
+
+kj::StringPtr Request::getUrl() {
+  return url;
+}
+
+jsg::Ref<Headers> Request::getHeaders(jsg::Lock& js) {
+  return headers.addRef();
+}
+
+void Request::shallowCopyHeadersTo(kj::HttpHeaders& out) {
+  headers->shallowCopyTo(out);
+}
+
+// -----------------------------------------------------------------------------
+// Response
+// -----------------------------------------------------------------------------
+
+Response::Response(jsg::Lock& js,
+    int statusCode,
+    kj::Maybe<kj::String> statusText,
+    jsg::Ref<Headers> headers,
+    kj::Maybe<Body::ExtractedBody> body)
+    : Body(kj::mv(body), *headers),
+      statusCode(statusCode),
+      statusText(kj::mv(statusText)),
+      headers(kj::mv(headers)) {}
+
+jsg::Ref<Response> Response::constructor(jsg::Lock& js,
+    jsg::Optional<kj::Maybe<Body::Initializer>> bodyInit,
+    jsg::Optional<Initializer> maybeInit) {
+  int statusCode = 200;
+  kj::Maybe<kj::String> statusText = kj::none;
+  jsg::Ref<Headers> headers = js.alloc<Headers>();
+
+  KJ_IF_SOME(init, maybeInit) {
+    KJ_SWITCH_ONEOF(init) {
+      KJ_CASE_ONEOF(dict, InitializerDict) {
+        KJ_IF_SOME(s, dict.status) {
+          JSG_REQUIRE(s >= 200 && s <= 599, RangeError,
+              "Response status must be in the range 200..599.");
+          statusCode = s;
+        }
+        KJ_IF_SOME(st, dict.statusText) {
+          statusText = kj::mv(st);
+        }
+        KJ_IF_SOME(h, dict.headers) {
+          headers = Headers::constructor(js, kj::mv(h));
+        }
+      }
+      KJ_CASE_ONEOF(resp, jsg::Ref<Response>) {
+        statusCode = resp->statusCode;
+        KJ_IF_SOME(st, resp->statusText) {
+          statusText = kj::str(st);
+        }
+        headers = resp->headers->clone(js);
+      }
+    }
+  }
+
+  kj::Maybe<Body::ExtractedBody> body = kj::none;
+  KJ_IF_SOME(bOpt, bodyInit) {
+    KJ_IF_SOME(b, bOpt) {
+      JSG_REQUIRE(!isNullBodyStatus(statusCode), TypeError,
+          "Response with null body status cannot have body.");
+      body = Body::extractBody(js, kj::mv(b));
+    }
+  }
+
+  return js.alloc<Response>(js, statusCode, kj::mv(statusText), kj::mv(headers), kj::mv(body));
+}
+
+jsg::Ref<Response> Response::redirect(
+    jsg::Lock& js, kj::String url, jsg::Optional<int> status) {
+  int code = status.orDefault(302);
+  JSG_REQUIRE(code == 301 || code == 302 || code == 303 || code == 307 || code == 308,
+      RangeError, "Invalid redirect status code.");
+  auto headers = js.alloc<Headers>();
+  headers->setCommon(capnp::CommonHeaderName::LOCATION, kj::mv(url));
+  return js.alloc<Response>(js, code, kj::none, kj::mv(headers), kj::none);
+}
+
+jsg::Ref<Response> Response::error(jsg::Lock& js) {
+  auto headers = js.alloc<Headers>(Headers::Guard::IMMUTABLE);
+  return js.alloc<Response>(js, 0, kj::none, kj::mv(headers), kj::none);
+}
+
+jsg::Ref<Response> Response::json_(
+    jsg::Lock& js, jsg::JsValue any, jsg::Optional<Initializer> maybeInit) {
+  auto jsonStr = js.jsonStringify(any);
+  auto resp = constructor(js,
+      kj::Maybe<Body::Initializer>(Body::Initializer(kj::mv(jsonStr))),
+      kj::mv(maybeInit));
+  if (!resp->headers->hasCommon(capnp::CommonHeaderName::CONTENT_TYPE)) {
+    resp->headers->setCommon(capnp::CommonHeaderName::CONTENT_TYPE, kj::str("application/json"));
+  } else {
+    // Response.json sets content-type to application/json if not explicitly supplied by init
+    // (Body::Body set text/plain;charset=UTF-8 for string init; replace if user didn't pass one).
+    auto cur = resp->headers->getCommon(js, capnp::CommonHeaderName::CONTENT_TYPE);
+    KJ_IF_SOME(v, cur) {
+      if (v == "text/plain;charset=UTF-8"_kj) {
+        resp->headers->setCommon(
+            capnp::CommonHeaderName::CONTENT_TYPE, kj::str("application/json"));
+      }
+    }
+  }
+  return resp;
+}
+
+jsg::Ref<Response> Response::clone(jsg::Lock& js) {
+  JSG_REQUIRE(!bodyUsed, TypeError, "Cannot clone a Response whose body has already been used.");
+  kj::Maybe<kj::String> st;
+  KJ_IF_SOME(s, statusText) {
+    st = kj::str(s);
+  }
+  return js.alloc<Response>(js, statusCode, kj::mv(st), headers->clone(js), cloneBody());
+}
+
+kj::StringPtr Response::getStatusText() const {
+  KJ_IF_SOME(st, statusText) {
+    return st;
+  }
+  return ""_kj;
+}
+
+kj::StringPtr Response::getReasonPhrase() const {
+  KJ_IF_SOME(st, statusText) {
+    if (st.size() > 0) return st;
+  }
+  return defaultReasonPhrase(statusCode);
+}
+
+jsg::Ref<Headers> Response::getHeaders(jsg::Lock& js) {
+  return headers.addRef();
+}
+
+kj::Promise<void> Response::send(
+    jsg::Lock& js, kj::HttpService::Response& outer, const kj::HttpHeaderTable& headerTable) {
+  kj::HttpHeaders outHeaders(headerTable);
+  headers->shallowCopyTo(outHeaders);
+
+  if (isNullBodyStatus(statusCode) || bodyBytes == kj::none) {
+    auto stream = outer.send(
+        static_cast<uint>(statusCode), getReasonPhrase(), outHeaders, uint64_t{0});
+    return kj::READY_NOW;
+  }
+
+  auto data = consumeBody(js);
+  auto stream = outer.send(
+      static_cast<uint>(statusCode), getReasonPhrase(), outHeaders, static_cast<uint64_t>(data.size()));
+  auto bytesPtr = data.asPtr();
+  auto writePromise = bytesPtr.size() > 0 ? stream->write(bytesPtr) : kj::Promise<void>(kj::READY_NOW);
+  return writePromise.attach(kj::mv(data), kj::mv(stream));
+}
+
+}  // namespace workerd::api

@@ -1,0 +1,292 @@
+--- a/src/kj/exception.c++
++++ b/src/kj/exception.c++
+@@ -1017,6 +1017,9 @@
+ }  // namespace
+ 
+ void printStackTraceOnCrash() {
++#ifdef ESP_PLATFORM
++  std::set_terminate(&terminateHandler);
++#else
+   // getStackTrace() lazily initializes the root exception callback, and on glibc the first call to
+   // backtrace() dynamically loads libgcc. Both operations allocate memory, so do them before
+   // installing the signal handlers.
+@@ -1064,6 +1067,7 @@
+ 
+   // Also override std::terminate() handler with something nicer for KJ.
+   std::set_terminate(&terminateHandler);
++#endif
+ }
+ #endif
+ 
+--- a/src/kj/async-io.c++
++++ b/src/kj/async-io.c++
+@@ -54,25 +54,19 @@
+ namespace kj {
+ 
+ Promise<size_t> AsyncInputStream::read(ArrayPtr<byte> buffer, size_t minBytes) {
+-  size_t result;
+-
+-  // Fast path: complete the read synchronously if the data is already available, avoiding
+-  // promise overhead.
++  auto finish = [buffer, minBytes](size_t result) mutable -> size_t {
++    if (result >= minBytes) {
++      return result;
++    }
++    // Short read indicates EOF.
++    kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "stream disconnected prematurely"));
++    buffer.first(minBytes).slice(result).fill(0);
++    return minBytes;
++  };
+   KJ_IF_SOME(syncResult, tryReadSync(buffer, minBytes)) {
+-    result = syncResult;
+-  } else {
+-    result = co_await tryRead(buffer.begin(), minBytes, buffer.size());
++    return finish(syncResult);
+   }
+-
+-  if (result >= minBytes) {
+-    co_return result;
+-  }
+-
+-  // Short read indicates EOF.
+-  kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "stream disconnected prematurely"));
+-  // Pretend we read zeros from the input.
+-  buffer.first(minBytes).slice(result).fill(0);
+-  co_return minBytes;
++  return tryRead(buffer.begin(), minBytes, buffer.size()).then(kj::mv(finish));
+ }
+ 
+ Maybe<size_t> AsyncInputStream::tryReadSync(ArrayPtr<byte> buffer, size_t minBytes) {
+@@ -124,6 +118,30 @@
+ Promise<uint64_t> unoptimizedPumpTo(
+     AsyncInputStream& input, AsyncOutputStream& output, uint64_t amount,
+     uint64_t completedSoFar) {
++#ifdef ESP_PLATFORM
++  struct Pump {
++    AsyncInputStream& input;
++    AsyncOutputStream& output;
++    uint64_t amount;
++    uint64_t doneSoFar;
++    byte buffer[1024];
++
++    Promise<uint64_t> next() {
++      uint64_t n = kj::min(amount - doneSoFar, sizeof(buffer));
++      if (n == 0) return doneSoFar;
++      return input.tryRead(buffer, 1, n).then([this](size_t readAmount) -> Promise<uint64_t> {
++        if (readAmount == 0) return doneSoFar;
++        doneSoFar += readAmount;
++        return output.write(arrayPtr(buffer).first(readAmount)).then([this]() {
++          return next();
++        });
++      });
++    }
++  };
++  auto pump = kj::heap<Pump>(Pump{input, output, amount, completedSoFar, {}});
++  auto promise = pump->next();
++  return promise.attach(kj::mv(pump));
++#else
+   // TODO(perf): This could be more efficient by reading half a buffer at a time and then
+   //   starting the next read concurrent with writing the data from the previous read.
+ 
+@@ -172,6 +190,7 @@
+       co_await kj::evalLater([]() {});
+     }
+   }
++#endif
+ }
+ 
+ Promise<uint64_t> AsyncInputStream::pumpTo(
+--- a/src/kj/compat/http.c++
++++ b/src/kj/compat/http.c++
+@@ -787,9 +787,31 @@
+ 
+ 
+ namespace {
++
++template <char...>
++struct FastCaseCmp;
++
++template <char first, char... rest>
++struct FastCaseCmp<first, rest...> {
++  static constexpr bool apply(const char* actual) {
++    return
++      ('a' <= first && first <= 'z') || ('A' <= first && first <= 'Z')
++        ? (*actual | 0x20) == (first | 0x20) && FastCaseCmp<rest...>::apply(actual + 1)
++        : *actual == first && FastCaseCmp<rest...>::apply(actual + 1);
++  }
++};
+ 
++template <>
++struct FastCaseCmp<> {
++  static constexpr bool apply(const char* actual) {
++    return *actual == '\0';
++  }
++};
++
+ template <char... chars>
+-constexpr bool fastCaseCmp(const char* actual);
++constexpr bool fastCaseCmp(const char* actual) {
++  return FastCaseCmp<chars...>::apply(actual);
++}
+ 
+ }  // namespace
+ 
+@@ -1445,6 +1467,8 @@
+ 
+ // =======================================================================================
+ 
++#ifndef ESP_PLATFORM
++
+ namespace {
+ 
+ template <typename Subclass>
+@@ -2364,32 +2388,7 @@
+   size_t chunkSize = 0;
+   bool clean = true;
+ };
+-
+-template <char...>
+-struct FastCaseCmp;
+ 
+-template <char first, char... rest>
+-struct FastCaseCmp<first, rest...> {
+-  static constexpr bool apply(const char* actual) {
+-    return
+-      ('a' <= first && first <= 'z') || ('A' <= first && first <= 'Z')
+-        ? (*actual | 0x20) == (first | 0x20) && FastCaseCmp<rest...>::apply(actual + 1)
+-        : *actual == first && FastCaseCmp<rest...>::apply(actual + 1);
+-  }
+-};
+-
+-template <>
+-struct FastCaseCmp<> {
+-  static constexpr bool apply(const char* actual) {
+-    return *actual == '\0';
+-  }
+-};
+-
+-template <char... chars>
+-constexpr bool fastCaseCmp(const char* actual) {
+-  return FastCaseCmp<chars...>::apply(actual);
+-}
+-
+ // Tests
+ static_assert(fastCaseCmp<'f','O','o','B','1'>("FooB1"), "");
+ static_assert(!fastCaseCmp<'f','O','o','B','2'>("FooB1"), "");
+@@ -7925,8 +7924,22 @@
+ 
+ kj::Own<HttpService> newHttpService(HttpClient& client) {
+   return kj::heap<HttpServiceAdapter>(client);
++}
++
++#else
++
++kj::Promise<HttpClient::WebSocketResponse> HttpClient::openWebSocket(
++    kj::StringPtr url, const HttpHeaders& headers) {
++  KJ_UNIMPLEMENTED("WebSocket is not implemented on ESP32");
+ }
+ 
++HttpClient::ConnectRequest HttpClient::connect(
++    kj::StringPtr host, const HttpHeaders& headers, HttpConnectSettings settings) {
++  KJ_UNIMPLEMENTED("CONNECT is not implemented by this HttpClient");
++}
++
++#endif  // !ESP_PLATFORM
++
+ // =======================================================================================
+ 
+ kj::Promise<void> HttpService::Response::sendError(
+@@ -7949,6 +7962,8 @@
+     kj::HttpConnectSettings settings) {
+   KJ_UNIMPLEMENTED("CONNECT is not implemented by this HttpService");
+ }
++
++#ifndef ESP_PLATFORM
+ 
+ class HttpServer::Connection final: private HttpService::Response,
+                                     private HttpService::ConnectResponse,
+@@ -8066,6 +8081,9 @@
+   }
+ 
+   kj::Promise<LoopResult> loop() {
++#ifdef ESP_PLATFORM
++    return BREAK_LOOP_CONN_ERR;
++#else
+     bool firstRequest = true;
+ 
+     while (true) {
+@@ -8177,9 +8195,13 @@
+         }
+       }
+     }
++#endif
+   }
+ 
+   kj::Promise<LoopResult> onHeaders(HttpHeaders::RequestConnectOrProtocolError&& requestOrProtocolError) {
++#ifdef ESP_PLATFORM
++    return BREAK_LOOP_CONN_ERR;
++#else
+     if (timedOut) {
+       // Client took too long to send anything, so we're going to close the connection. In
+       // theory, we should send back an HTTP 408 error -- it is designed exactly for this
+@@ -8238,9 +8260,13 @@
+     }
+ 
+     KJ_UNREACHABLE;
++#endif
+   }
+ 
+   kj::Promise<LoopResult> onConnect(HttpHeaders::ConnectRequest& request) {
++#ifdef ESP_PLATFORM
++    return BREAK_LOOP_CONN_ERR;
++#else
+     auto& headers = httpInput.getHeaders();
+ 
+     currentMethod = HttpMethod::CONNECT;
+@@ -8301,9 +8327,13 @@
+ 
+     co_await httpOutput.flush();
+     co_return BREAK_LOOP_CONN_ERR;
++#endif
+   }
+ 
+   kj::Promise<LoopResult> onRequest(HttpHeaders::Request& request) {
++#ifdef ESP_PLATFORM
++    return BREAK_LOOP_CONN_ERR;
++#else
+     auto& headers = httpInput.getHeaders();
+ 
+     currentMethod = request.method;
+@@ -8430,6 +8460,7 @@
+         co_return BREAK_LOOP_CONN_ERR;
+       }
+     }
++#endif
+   }
+ 
+   kj::Own<kj::AsyncOutputStream> send(
+@@ -8624,6 +8655,9 @@
+   }
+ 
+   kj::Promise<LoopResult> finishSendingError(kj::Promise<void> promise) {
++#ifdef ESP_PLATFORM
++    return promise.then([]() { return BREAK_LOOP_CONN_ERR; });
++#else
+     co_await promise;
+     if (!httpOutput.isBroken()) {
+       // Skip flush for broken streams, since it will throw an exception that may be worse than
+@@ -8639,6 +8673,7 @@
+       });
+     }
+     co_return BREAK_LOOP_CONN_ERR;
++#endif
+   }
+ 
+   kj::Own<WebSocket> sendWebSocketError(StringPtr errorMessage) {
+@@ -8929,4 +8964,6 @@
+   return body->write(errorMessage.asBytes()).attach(kj::mv(body));
+ }
+ 
++#endif  // !ESP_PLATFORM
++
+ } // namespace kj

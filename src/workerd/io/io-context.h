@@ -4,6 +4,10 @@
 
 #pragma once
 
+#if defined(WORKERD_ESP32) && WORKERD_ESP32
+#include <workerd/esp32/esp-io-context.h>
+#else
+
 #include "io-own.h"
 #include "worker.h"
 
@@ -2456,3 +2460,4 @@ jsg::PromiseForResult<Func, void, true> IoContext::blockConcurrencyWhileImpl(
 }
 
 }  // namespace workerd
+#endif  // WORKERD_ESP32

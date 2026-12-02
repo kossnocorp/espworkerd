@@ -3,7 +3,12 @@
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/memory.h>
 #include <workerd/io/compatibility-date.capnp.h>
+#include <workerd/util/features-config.h>
+#if defined(WORKERD_ESP32) && WORKERD_ESP32
+#include <capnp/compat/http-over-capnp.capnp.h>
+#else
 #include <workerd/io/worker-interface.capnp.h>
+#endif
 #include <kj/compat/http.h>
 
 namespace workerd::api {
@@ -160,11 +165,13 @@ public:
     });
   }
 
+#if WORKERD_ENABLE_SERIALIZATION
   void serialize(jsg::Lock& js, jsg::Serializer& serializer);
   static jsg::Ref<Headers> deserialize(
       jsg::Lock& js, rpc::SerializationTag tag, jsg::Deserializer& deserializer);
 
   JSG_SERIALIZABLE(rpc::SerializationTag::HEADERS);
+#endif
 
   void visitForMemoryInfo(jsg::MemoryTracker& tracker) const;
 

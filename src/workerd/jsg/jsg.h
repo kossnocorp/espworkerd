@@ -3,6 +3,9 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 #pragma once
+#if defined(WORKERD_JS_QUICKJS) && WORKERD_JS_QUICKJS
+#include <workerd/jsg/quickjs/jsg-quickjs.h>
+#else
 // Main public interface to JSG library.
 //
 // Any files declaring an API to export to JavaScript will need to include this header.
@@ -3888,3 +3891,4 @@ class JsgCatchScope {
 #ifndef JSG_IMPLEMENTATION
 #include <workerd/jsg/type-wrapper.h>
 #endif  // JSG_IMPLEMENTATION
+#endif  // WORKERD_JS_QUICKJS

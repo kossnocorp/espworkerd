@@ -110,6 +110,7 @@ set(GEN_DIR "${CMAKE_CURRENT_LIST_DIR}/../generated")
 add_library(workerd_core STATIC
     "${GEN_DIR}/workerd/io/compatibility-date.capnp.c++"
     "${GEN_DIR}/workerd/io/outcome.capnp.c++"
+    "${GEN_DIR}/per_isolate/webstreams-bundle.c++"
     "${WORKERD_SRC}/workerd/util/canceler.c++"
     "${WORKERD_SRC}/workerd/util/strings.c++"
     "${WORKERD_SRC}/workerd/jsg/url.c++"
@@ -123,6 +124,7 @@ add_library(workerd_core STATIC
     "${WORKERD_SRC}/workerd/io/io-util.c++"
     "${WORKERD_SRC}/workerd/esp32/esp-event-port.c++"
     "${WORKERD_SRC}/workerd/esp32/esp-io-context.c++"
+    "${WORKERD_SRC}/workerd/esp32/esp-streams.c++"
     "${WORKERD_SRC}/workerd/esp32/esp-http.c++"
     "${WORKERD_SRC}/workerd/esp32/esp-worker.c++"
 )
@@ -144,3 +146,8 @@ add_executable(checkpoint_m2_2
     checkpoint_m2_2.c++
 )
 target_link_libraries(checkpoint_m2_2 PRIVATE workerd_core pthread m)
+
+add_executable(checkpoint_m2_3
+    checkpoint_m2_3.c++
+)
+target_link_libraries(checkpoint_m2_3 PRIVATE workerd_core pthread m)

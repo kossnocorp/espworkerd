@@ -36,13 +36,19 @@ struct PendingHttpRequest {
   kj::Vector<HeaderPair> reqHeaders;
   kj::Array<kj::byte> reqBody;
 
-  // Populated by the Worker task before signaling doneSem:
+  // Populated by the Worker task before signaling headersSem:
   uint statusCode = 500;
   kj::String statusLine;
   kj::Vector<HeaderPair> respHeaders;
   kj::Vector<kj::byte> respBody;
 
-  SemaphoreHandle_t doneSem = nullptr;
+  // Chunked streaming state (used when expectedBodySize == kj::none):
+  bool isChunked = false;
+  volatile bool sendFailed = false;
+  QueueHandle_t chunkQueue = nullptr;  // carries kj::Array<kj::byte>*; nullptr == EOF sentinel
+
+  SemaphoreHandle_t headersSem = nullptr;     // signals headers (+ buffered body) ready
+  SemaphoreHandle_t workerDoneSem = nullptr;  // signals Worker task finished touching `pending`
 };
 
 class BufferInputStream final: public kj::AsyncInputStream {
@@ -88,19 +94,81 @@ class VectorOutputStream final: public kj::AsyncOutputStream {
   kj::Vector<kj::byte>& out;
 };
 
+class ChunkedOutputStream final: public kj::AsyncOutputStream {
+ public:
+  explicit ChunkedOutputStream(PendingHttpRequest& pending): pending(pending) {}
+
+  ~ChunkedOutputStream() noexcept(false) {
+    finish();
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> buffer) override {
+    if (pending.sendFailed) {
+      return KJ_EXCEPTION(DISCONNECTED, "HTTP client disconnected during chunked response");
+    }
+    if (buffer.size() == 0) {
+      return kj::READY_NOW;
+    }
+    auto* chunk = new kj::Array<kj::byte>(kj::heapArray<kj::byte>(buffer.size()));
+    std::memcpy(chunk->begin(), buffer.begin(), buffer.size());
+    if (xQueueSend(pending.chunkQueue, &chunk, portMAX_DELAY) != pdTRUE) {
+      delete chunk;
+      return KJ_EXCEPTION(FAILED, "Failed to enqueue HTTP chunk");
+    }
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+    for (auto piece: pieces) {
+      auto p = write(piece);
+      if (pending.sendFailed) return p;
+    }
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> whenWriteDisconnected() override {
+    return kj::NEVER_DONE;
+  }
+
+ private:
+  void finish() {
+    if (finished) return;
+    finished = true;
+    kj::Array<kj::byte>* eofSentinel = nullptr;
+    xQueueSend(pending.chunkQueue, &eofSentinel, portMAX_DELAY);
+  }
+
+  PendingHttpRequest& pending;
+  bool finished = false;
+};
+
 class PendingResponseCapture final: public kj::HttpService::Response {
  public:
   explicit PendingResponseCapture(PendingHttpRequest& pending): pending(pending) {}
 
+  bool headersSignaled() const {
+    return signaled;
+  }
+
   kj::Own<kj::AsyncOutputStream> send(uint statusCode,
       kj::StringPtr statusText,
       const kj::HttpHeaders& headers,
-      kj::Maybe<uint64_t>) override {
+      kj::Maybe<uint64_t> expectedBodySize) override {
     pending.statusCode = statusCode;
     pending.statusLine = kj::str(statusCode, " ", statusText);
     headers.forEach([this](kj::StringPtr name, kj::StringPtr value) {
       pending.respHeaders.add(HeaderPair{kj::str(name), kj::str(value)});
     });
+
+    if (expectedBodySize == kj::none) {
+      // Streaming response: wake the httpd task immediately so chunks stream live.
+      pending.isChunked = true;
+      signaled = true;
+      xSemaphoreGive(pending.headersSem);
+      return kj::heap<ChunkedOutputStream>(pending);
+    }
+
+    pending.isChunked = false;
     return kj::heap<VectorOutputStream>(pending.respBody);
   }
 
@@ -110,6 +178,7 @@ class PendingResponseCapture final: public kj::HttpService::Response {
 
  private:
   PendingHttpRequest& pending;
+  bool signaled = false;
 };
 
 kj::HttpMethod mapHttpdMethod(int method) {
@@ -216,6 +285,7 @@ struct EspHttpServer::Impl {
           if (pending == nullptr) {
             break;
           }
+          bool headersAlreadySignaled = false;
           try {
             // Sync kj::Timer to current esp_timer wall clock before scheduling any request timers.
             eventPort.poll();
@@ -229,15 +299,21 @@ struct EspHttpServer::Impl {
             entrypoint->request(
                 pending->method, pending->url, kjHeaders, bodyStream, capture)
                 .wait(waitScope);
+            headersAlreadySignaled = capture.headersSignaled();
           } catch (kj::Exception& e) {
             ESP_LOGE(TAG, "Dispatch exception: %s", e.getDescription().cStr());
-            pending->statusCode = 500;
-            pending->statusLine = kj::str("500 Internal Server Error");
-            auto msg = kj::str("Internal error: ", e.getDescription());
-            pending->respBody.clear();
-            pending->respBody.addAll(msg.asBytes());
+            if (!pending->isChunked) {
+              pending->statusCode = 500;
+              pending->statusLine = kj::str("500 Internal Server Error");
+              auto msg = kj::str("Internal error: ", e.getDescription());
+              pending->respBody.clear();
+              pending->respBody.addAll(msg.asBytes());
+            }
           }
-          xSemaphoreGive(pending->doneSem);
+          if (!headersAlreadySignaled && !pending->isChunked) {
+            xSemaphoreGive(pending->headersSem);
+          }
+          xSemaphoreGive(pending->workerDoneSem);
         }
       }
     } catch (kj::Exception& e) {
@@ -292,40 +368,77 @@ struct EspHttpServer::Impl {
       pending.reqBody = kj::mv(buf);
     }
 
-    pending.doneSem = xSemaphoreCreateBinary();
-    if (pending.doneSem == nullptr) {
+    pending.headersSem = xSemaphoreCreateBinary();
+    pending.workerDoneSem = xSemaphoreCreateBinary();
+    pending.chunkQueue = xQueueCreate(4, sizeof(kj::Array<kj::byte>*));
+    if (pending.headersSem == nullptr || pending.workerDoneSem == nullptr ||
+        pending.chunkQueue == nullptr) {
+      if (pending.headersSem) vSemaphoreDelete(pending.headersSem);
+      if (pending.workerDoneSem) vSemaphoreDelete(pending.workerDoneSem);
+      if (pending.chunkQueue) vQueueDelete(pending.chunkQueue);
       httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
       return ESP_FAIL;
     }
 
     PendingHttpRequest* ptr = &pending;
     if (xQueueSend(self->reqQueue, &ptr, pdMS_TO_TICKS(5000)) != pdTRUE) {
-      vSemaphoreDelete(pending.doneSem);
+      vSemaphoreDelete(pending.headersSem);
+      vSemaphoreDelete(pending.workerDoneSem);
+      vQueueDelete(pending.chunkQueue);
       httpd_resp_set_status(req, "503 Service Unavailable");
       httpd_resp_sendstr(req, "Worker queue full");
       return ESP_OK;
     }
 
-    xSemaphoreTake(pending.doneSem, portMAX_DELAY);
-    vSemaphoreDelete(pending.doneSem);
+    xSemaphoreTake(pending.headersSem, portMAX_DELAY);
 
-    // Send response status, headers, and body back via esp_http_server.
+    // Send response status and headers back via esp_http_server.
     if (pending.statusLine.size() > 0) {
       httpd_resp_set_status(req, pending.statusLine.cStr());
     }
     for (const auto& hdr: pending.respHeaders) {
       if (strcasecmp(hdr.name.cStr(), "content-type") == 0) {
         httpd_resp_set_type(req, hdr.value.cStr());
-      } else if (strcasecmp(hdr.name.cStr(), "content-length") == 0) {
-        // httpd_resp_send sets Content-Length automatically.
+      } else if (strcasecmp(hdr.name.cStr(), "content-length") == 0 ||
+                 strcasecmp(hdr.name.cStr(), "transfer-encoding") == 0) {
+        // httpd_resp_send / httpd_resp_send_chunk manage Content-Length and Transfer-Encoding.
       } else {
         httpd_resp_set_hdr(req, hdr.name.cStr(), hdr.value.cStr());
       }
     }
 
-    return httpd_resp_send(req,
-        reinterpret_cast<const char*>(pending.respBody.begin()),
-        static_cast<ssize_t>(pending.respBody.size()));
+    esp_err_t sendRes = ESP_OK;
+    if (pending.isChunked) {
+      // Live chunked HTTP/1.1 streaming: send each chunk as it arrives from ReadableStream.
+      kj::Array<kj::byte>* chunk = nullptr;
+      while (xQueueReceive(pending.chunkQueue, &chunk, portMAX_DELAY) == pdTRUE) {
+        if (chunk == nullptr) {
+          break;
+        }
+        if (!pending.sendFailed && chunk->size() > 0) {
+          sendRes = httpd_resp_send_chunk(
+              req, reinterpret_cast<const char*>(chunk->begin()), static_cast<ssize_t>(chunk->size()));
+          if (sendRes != ESP_OK) {
+            pending.sendFailed = true;
+          }
+        }
+        delete chunk;
+      }
+      if (!pending.sendFailed) {
+        sendRes = httpd_resp_send_chunk(req, nullptr, 0);
+      }
+    } else {
+      sendRes = httpd_resp_send(req,
+          reinterpret_cast<const char*>(pending.respBody.begin()),
+          static_cast<ssize_t>(pending.respBody.size()));
+    }
+
+    // Wait for Worker task to finish touching `pending` before freeing stack state.
+    xSemaphoreTake(pending.workerDoneSem, portMAX_DELAY);
+    vSemaphoreDelete(pending.headersSem);
+    vSemaphoreDelete(pending.workerDoneSem);
+    vQueueDelete(pending.chunkQueue);
+    return sendRes;
   }
 };
 

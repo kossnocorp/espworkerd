@@ -10,6 +10,7 @@
 #include <workerd/api/headers.h>
 #include <workerd/api/http.h>
 #include <workerd/api/url-standard.h>
+#include <workerd/esp32/esp-streams.h>
 #include <workerd/io/features.h>
 
 #include <cmath>
@@ -185,7 +186,15 @@ class EspWorkerEntrypoint final: public WorkerInterface {
               }));
           auto* ioCtxPtr = ioCtx.get();
 
-          auto sendError = [this, &response](kj::Exception&& e) -> kj::Promise<void> {
+          auto responseSent = kj::heap<bool>(false);
+          auto* responseSentPtr = responseSent.get();
+
+          auto sendError = [this, &response, responseSentPtr](kj::Exception&& e) -> kj::Promise<void> {
+            if (*responseSentPtr) {
+              // Response headers were already sent (e.g. mid-stream error during chunked streaming).
+              return kj::READY_NOW;
+            }
+            *responseSentPtr = true;
             auto msg = kj::str("Worker exception: ", e.getDescription());
             kj::HttpHeaders errHeaders(headerTable);
             errHeaders.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "text/plain; charset=utf-8");
@@ -205,7 +214,8 @@ class EspWorkerEntrypoint final: public WorkerInterface {
             auto reqHeaders = js.alloc<api::Headers>(js, headers, api::Headers::Guard::NONE);
             kj::Maybe<api::Body::ExtractedBody> reqBody = kj::none;
             if (bodyBytes.size() > 0) {
-              reqBody = api::Body::ExtractedBody{kj::mv(bodyBytes), kj::none};
+              reqBody = api::Body::ExtractedBody{
+                  api::Body::Storage(kj::mv(bodyBytes)), kj::none};
             }
             auto req = js.alloc<api::Request>(js, method, url, kj::mv(reqHeaders), kj::mv(reqBody));
 
@@ -262,19 +272,21 @@ class EspWorkerEntrypoint final: public WorkerInterface {
 
           // Worker::Lock and IoContext::Scope are released while waiting on async KJ events.
           return respPromise
-              .then([this, ioCtxPtr, &response](jsg::Ref<api::Response> resp) -> kj::Promise<void> {
+              .then([this, ioCtxPtr, &response, responseSentPtr](
+                        jsg::Ref<api::Response> resp) -> kj::Promise<void> {
                 kj::Promise<void> sendPromise = nullptr;
                 {
                   IoContext::Scope ioScope(*ioCtxPtr);
                   Worker::Lock lock(worker->getIsolate());
                   auto& js = lock.getJsgLock();
                   js.drainMicrotasks();
+                  *responseSentPtr = true;
                   sendPromise = resp->send(js, response, headerTable);
                 }
                 return sendPromise.then([ioCtxPtr]() { return ioCtxPtr->drainWaitUntil(); });
               })
               .catch_(kj::mv(sendError))
-              .attach(kj::mv(ioCtx));
+              .attach(kj::mv(ioCtx), kj::mv(responseSent));
         });
   }
 
@@ -343,6 +355,8 @@ Worker::Isolate::Isolate(size_t memoryLimitBytes, size_t maxStackBytes) {
   jsg::registerResourceType<api::EventTarget>(js, "EventTarget");
   jsg::registerResourceType<api::AbortSignal>(js, "AbortSignal", featureFlags);
   jsg::registerResourceType<api::AbortController>(js, "AbortController", featureFlags);
+  jsg::registerResourceTypeWithVisibility<api::AbortAlgorithmHandle>(
+      js, "AbortAlgorithmHandle", /*exposeGlobal=*/false);
   jsg::registerResourceTypeWithVisibility<api::Scheduler>(js, "Scheduler", /*exposeGlobal=*/false);
   js.getGlobal().set(js, "scheduler"_kj,
       jsg::JsValue(js.getContext(), jsg::toQuickJs(js, js.alloc<api::Scheduler>()), true));
@@ -358,6 +372,12 @@ Worker::Isolate::Isolate(size_t memoryLimitBytes, size_t maxStackBytes) {
   jsg::registerResourceType<api::Response>(js, "Response", featureFlags);
   jsg::registerResourceTypeWithVisibility<ExecutionContext>(
       js, "ExecutionContext", /*exposeGlobal=*/false);
+
+  // Install real upstream src/per_isolate/webstreams/ globals.
+  // On PSRAM/host builds (>= 1 MB JS limit), load eagerly before any user code runs;
+  // on constrained builds, install lazy globals so non-streaming Workers pay 0 RAM.
+  bool eagerStreams = (memoryLimitBytes >= 1024 * 1024);
+  streamsState = esp32::installPerIsolateWebStreams(js, eagerStreams);
 }
 
 Worker::Isolate::~Isolate() noexcept(false) = default;

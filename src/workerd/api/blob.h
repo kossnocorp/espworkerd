@@ -8,6 +8,8 @@
 
 #if WORKERD_ENABLE_STREAMS
 #include <workerd/api/js-readable-stream.h>
+#elif WORKERD_ESP32
+#include <workerd/esp32/esp-streams.h>
 #endif
 #include <workerd/io/compatibility-date.capnp.h>
 #if WORKERD_ENABLE_SERIALIZATION
@@ -72,6 +74,8 @@ class Blob: public jsg::Object {
   jsg::Promise<jsg::JsRef<jsg::JsString>> text(jsg::Lock& js);
 #if WORKERD_ENABLE_STREAMS
   JsReadableStream stream(jsg::Lock& js);
+#elif WORKERD_ESP32
+  jsg::JsValue stream(jsg::Lock& js);
 #endif
 
   JSG_RESOURCE_TYPE(Blob, CompatibilityFlags::Reader flags) {
@@ -87,7 +91,7 @@ class Blob: public jsg::Object {
     JSG_METHOD(arrayBuffer);
     JSG_METHOD(bytes);
     JSG_METHOD(text);
-#if WORKERD_ENABLE_STREAMS
+#if WORKERD_ENABLE_STREAMS || WORKERD_ESP32
     JSG_METHOD(stream);
 #endif
 

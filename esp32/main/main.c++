@@ -54,6 +54,29 @@ export default {
         headers: { "X-Powered-By": "workerd-esp32" },
       });
     }
+    if (url.pathname === "/stream") {
+      const count = Math.min(10, Math.max(1, Number(url.searchParams.get("n") || "3")));
+      const delayMs = Math.min(500, Math.max(0, Number(url.searchParams.get("ms") || "20")));
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(controller) {
+          for (let i = 1; i <= count; i++) {
+            if (delayMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, delayMs));
+            }
+            controller.enqueue(enc.encode(`chunk ${i}/${count} from ESP32\n`));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Powered-By": "workerd-esp32",
+        },
+      });
+    }
     return new Response("Hello from ESP32!", {
       status: 200,
       headers: {
@@ -191,9 +214,9 @@ extern "C" void app_main(void) {
   serverCfg.port = static_cast<uint16_t>(CONFIG_WORKERD_HTTP_PORT);
   serverCfg.workerModuleCode = kWorkerModule;
   serverCfg.workerModuleName = "worker.js"_kj;
-  serverCfg.jsMemoryLimitBytes = (psramFree >= 1024 * 1024) ? (1024 * 1024) : (192 * 1024);
-  serverCfg.jsMaxStackBytes = 12 * 1024;
-  serverCfg.workerTaskStackBytes = 24 * 1024;
+  serverCfg.jsMemoryLimitBytes = (psramFree >= 1024 * 1024) ? (1024 * 1024) : (256 * 1024);
+  serverCfg.jsMaxStackBytes = 16 * 1024;
+  serverCfg.workerTaskStackBytes = 28 * 1024;
 
   sServer = new workerd::esp32::EspHttpServer(serverCfg);
   ESP_ERROR_CHECK(sServer->start());

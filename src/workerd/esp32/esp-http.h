@@ -10,6 +10,7 @@
 #include <workerd/api/basics.h>
 #include <workerd/api/blob.h>
 #include <workerd/api/headers.h>
+#include <workerd/esp32/esp-streams.h>
 #include <workerd/io/compatibility-date.capnp.h>
 #include <workerd/jsg/jsg.h>
 
@@ -20,10 +21,16 @@ namespace workerd::api {
 
 class Body: public jsg::Object {
  public:
-  using Initializer = kj::OneOf<jsg::Ref<Blob>, kj::Array<kj::byte>, kj::String>;
+  using Initializer = kj::OneOf<
+      esp32::ReadableStreamHandle,
+      jsg::Ref<Blob>,
+      kj::Array<kj::byte>,
+      kj::String>;
+
+  using Storage = kj::OneOf<kj::Array<kj::byte>, esp32::ReadableStreamHandle>;
 
   struct ExtractedBody {
-    kj::Array<kj::byte> bytes;
+    Storage data;
     kj::Maybe<kj::String> contentType;
   };
 
@@ -31,13 +38,14 @@ class Body: public jsg::Object {
 
   Body(kj::Maybe<ExtractedBody> body, Headers& headers);
 
-  bool getBodyUsed() const {
-    return bodyUsed;
-  }
+  bool getBodyUsed(jsg::Lock& js) const;
+  kj::Maybe<jsg::JsValue> getBody(jsg::Lock& js);
 
   kj::Maybe<kj::ArrayPtr<const kj::byte>> tryGetBodyBytes() const {
-    KJ_IF_SOME(b, bodyBytes) {
-      return b.asPtr();
+    KJ_IF_SOME(s, bodyStorage) {
+      KJ_IF_SOME(b, s.tryGet<kj::Array<kj::byte>>()) {
+        return b.asPtr();
+      }
     }
     return kj::none;
   }
@@ -49,6 +57,7 @@ class Body: public jsg::Object {
   jsg::Promise<jsg::Ref<Blob>> blob(jsg::Lock& js);
 
   JSG_RESOURCE_TYPE(Body, CompatibilityFlags::Reader flags) {
+    JSG_READONLY_PROTOTYPE_PROPERTY(body, getBody);
     JSG_READONLY_PROTOTYPE_PROPERTY(bodyUsed, getBodyUsed);
     JSG_METHOD(text);
     JSG_METHOD(json);
@@ -57,11 +66,20 @@ class Body: public jsg::Object {
     JSG_METHOD(blob);
   }
 
- protected:
-  kj::Maybe<ExtractedBody> cloneBody() const;
-  kj::Array<kj::byte> consumeBody(jsg::Lock& js);
+  void visitForGc(jsg::GcVisitor& visitor) {
+    KJ_IF_SOME(s, bodyStorage) {
+      KJ_IF_SOME(stream, s.tryGet<esp32::ReadableStreamHandle>()) {
+        stream.visitForGc(visitor);
+      }
+    }
+  }
 
-  kj::Maybe<kj::Array<kj::byte>> bodyBytes;
+ protected:
+  kj::Maybe<ExtractedBody> cloneBody(jsg::Lock& js);
+  kj::Array<kj::byte> consumeBufferedBody(jsg::Lock& js);
+  kj::Maybe<esp32::ReadableStreamHandle> tryTakeStream(jsg::Lock& js);
+
+  kj::Maybe<Storage> bodyStorage;
   kj::String bodyContentType;
   bool bodyUsed = false;
 };
@@ -113,6 +131,7 @@ class Request final: public Body {
   }
 
   void visitForGc(jsg::GcVisitor& visitor) {
+    Body::visitForGc(visitor);
     visitor.visit(headers, signal);
   }
 
@@ -192,6 +211,7 @@ class Response final: public Body {
   }
 
   void visitForGc(jsg::GcVisitor& visitor) {
+    Body::visitForGc(visitor);
     visitor.visit(headers);
   }
 

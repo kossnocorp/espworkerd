@@ -351,6 +351,10 @@ JsReadableStream Blob::stream(jsg::Lock& js) {
   // are unreadable.
   return JsReadableStream::create(js, IoContext::current(), newMemorySource(getData(js)));
 }
+#elif WORKERD_ESP32
+jsg::JsValue Blob::stream(jsg::Lock& js) {
+  return esp32::createBytesReadableStream(js, getData(js));
+}
 #endif
 
 // =======================================================================================

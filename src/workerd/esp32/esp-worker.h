@@ -8,6 +8,7 @@
 // and WorkerInterface entrypoint for WORKERD_ESP32 builds (QuickJS-NG backend).
 
 #include <workerd/esp32/esp-io-context.h>
+#include <workerd/esp32/esp-streams.h>
 #include <workerd/io/compatibility-date.capnp.h>
 #include <workerd/io/worker-interface.h>
 #include <workerd/jsg/jsg.h>
@@ -85,12 +86,17 @@ class Worker final: public kj::AtomicRefcounted {
     TimeoutId::Generator& getTimeoutIdGenerator() const {
       return timeoutIdGenerator;
     }
+    esp32::PerIsolateStreamsState& getStreamsState() const {
+      return *const_cast<esp32::PerIsolateStreamsState*>(streamsState.get());
+    }
 
    private:
     capnp::MallocMessageBuilder flagsMessage;
     CompatibilityFlags::Reader featureFlags;
     kj::Own<Api> api;
     kj::Own<jsg::IsolateBase> jsgIsolate;
+    // Declared after jsgIsolate so its JSValue handles are released before JS_FreeContext/Runtime.
+    kj::Own<esp32::PerIsolateStreamsState> streamsState;
     LimitEnforcer limitEnforcer;
     mutable TimeoutId::Generator timeoutIdGenerator;
   };

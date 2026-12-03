@@ -3,6 +3,7 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 #include <workerd/esp32/esp-http.h>
+#include <workerd/esp32/esp-io-context.h>
 #include <workerd/util/strings.h>
 
 #include <cstring>
@@ -61,8 +62,31 @@ kj::HttpMethod parseMethodOrThrow(kj::StringPtr methodStr) {
 // Body
 // -----------------------------------------------------------------------------
 
+namespace {
+
+// Chains `onFulfilled` onto a JS Promise via Promise.prototype.then.
+JSValue chainPromiseThen(jsg::Lock& js, jsg::JsValue promiseVal, jsg::JsValue onFulfilled) {
+  JSContext* ctx = js.getContext();
+  JSValue thenMethod = JS_GetPropertyStr(ctx, promiseVal.raw(), "then");
+  if (JS_IsException(thenMethod)) {
+    throw jsg::JsExceptionThrown();
+  }
+  JSValue arg = onFulfilled.raw();
+  JSValue next = JS_Call(ctx, thenMethod, promiseVal.raw(), 1, &arg);
+  JS_FreeValue(ctx, thenMethod);
+  if (JS_IsException(next)) {
+    throw jsg::JsExceptionThrown();
+  }
+  return next;
+}
+
+}  // namespace
+
 Body::ExtractedBody Body::extractBody(jsg::Lock& js, Initializer init) {
   KJ_SWITCH_ONEOF(init) {
+    KJ_CASE_ONEOF(stream, esp32::ReadableStreamHandle) {
+      return ExtractedBody{Storage(kj::mv(stream)), kj::none};
+    }
     KJ_CASE_ONEOF(blob, jsg::Ref<Blob>) {
       auto data = blob->getData(js);
       auto bytes = kj::heapArray<kj::byte>(data.size());
@@ -73,17 +97,17 @@ Body::ExtractedBody Body::extractBody(jsg::Lock& js, Initializer init) {
       if (blob->getType().size() > 0) {
         ct = kj::str(blob->getType());
       }
-      return ExtractedBody{kj::mv(bytes), kj::mv(ct)};
+      return ExtractedBody{Storage(kj::mv(bytes)), kj::mv(ct)};
     }
     KJ_CASE_ONEOF(arr, kj::Array<kj::byte>) {
-      return ExtractedBody{kj::mv(arr), kj::none};
+      return ExtractedBody{Storage(kj::mv(arr)), kj::none};
     }
     KJ_CASE_ONEOF(str, kj::String) {
       auto bytes = kj::heapArray<kj::byte>(str.size());
       if (str.size() > 0) {
         std::memcpy(bytes.begin(), str.begin(), str.size());
       }
-      return ExtractedBody{kj::mv(bytes), kj::str("text/plain;charset=UTF-8")};
+      return ExtractedBody{Storage(kj::mv(bytes)), kj::str("text/plain;charset=UTF-8")};
     }
   }
   KJ_UNREACHABLE;
@@ -96,60 +120,183 @@ Body::Body(kj::Maybe<ExtractedBody> body, Headers& headers) {
         headers.setCommon(capnp::CommonHeaderName::CONTENT_TYPE, kj::mv(ct));
       }
     }
-    bodyBytes = kj::mv(b.bytes);
+    bodyStorage = kj::mv(b.data);
   }
   KJ_IF_SOME(ct, headers.getCommon(jsg::Lock::from(nullptr), capnp::CommonHeaderName::CONTENT_TYPE)) {
     bodyContentType = kj::mv(ct);
   }
 }
 
-kj::Maybe<Body::ExtractedBody> Body::cloneBody() const {
-  KJ_IF_SOME(b, bodyBytes) {
-    auto copy = kj::heapArray<kj::byte>(b.size());
-    if (b.size() > 0) {
-      std::memcpy(copy.begin(), b.begin(), b.size());
+bool Body::getBodyUsed(jsg::Lock& js) const {
+  if (bodyUsed) return true;
+  KJ_IF_SOME(s, bodyStorage) {
+    KJ_IF_SOME(stream, s.tryGet<esp32::ReadableStreamHandle>()) {
+      return esp32::isReadableStreamDisturbed(js, stream);
     }
-    return ExtractedBody{kj::mv(copy), kj::none};
+  }
+  return false;
+}
+
+kj::Maybe<jsg::JsValue> Body::getBody(jsg::Lock& js) {
+  KJ_IF_SOME(s, bodyStorage) {
+    KJ_SWITCH_ONEOF(s) {
+      KJ_CASE_ONEOF(stream, esp32::ReadableStreamHandle) {
+        return stream.getHandle(js);
+      }
+      KJ_CASE_ONEOF(bytes, kj::Array<kj::byte>) {
+        // Lazily wrap buffered bytes into a real byte-capable ReadableStream.
+        auto rsVal = esp32::createBytesReadableStream(js, bytes.asPtr());
+        esp32::ReadableStreamHandle handle(jsg::Value(js.getContext(), rsVal.raw(), false));
+        bodyStorage = Storage(kj::mv(handle));
+        return kj::mv(rsVal);
+      }
+    }
   }
   return kj::none;
 }
 
-kj::Array<kj::byte> Body::consumeBody(jsg::Lock& js) {
+kj::Maybe<Body::ExtractedBody> Body::cloneBody(jsg::Lock& js) {
+  KJ_IF_SOME(s, bodyStorage) {
+    KJ_SWITCH_ONEOF(s) {
+      KJ_CASE_ONEOF(bytes, kj::Array<kj::byte>) {
+        auto copy = kj::heapArray<kj::byte>(bytes.size());
+        if (bytes.size() > 0) {
+          std::memcpy(copy.begin(), bytes.begin(), bytes.size());
+        }
+        return ExtractedBody{Storage(kj::mv(copy)), kj::none};
+      }
+      KJ_CASE_ONEOF(stream, esp32::ReadableStreamHandle) {
+        JSG_REQUIRE(!esp32::isReadableStreamDisturbed(js, stream) &&
+                        !esp32::isReadableStreamLocked(js, stream),
+            TypeError, "Cannot clone a Request/Response whose body stream is locked or disturbed.");
+        auto teed = esp32::teeReadableStream(js, stream);
+        bodyStorage = Storage(kj::mv(teed.branch1));
+        return ExtractedBody{Storage(kj::mv(teed.branch2)), kj::none};
+      }
+    }
+  }
+  return kj::none;
+}
+
+kj::Maybe<esp32::ReadableStreamHandle> Body::tryTakeStream(jsg::Lock& js) {
+  KJ_IF_SOME(s, bodyStorage) {
+    KJ_IF_SOME(stream, s.tryGet<esp32::ReadableStreamHandle>()) {
+      JSG_REQUIRE(!bodyUsed && !esp32::isReadableStreamDisturbed(js, stream) &&
+                      !esp32::isReadableStreamLocked(js, stream),
+          TypeError, "Can't read from request/response body more than once.");
+      bodyUsed = true;
+      auto out = kj::mv(stream);
+      bodyStorage = kj::none;
+      return out;
+    }
+  }
+  return kj::none;
+}
+
+kj::Array<kj::byte> Body::consumeBufferedBody(jsg::Lock& js) {
   JSG_REQUIRE(!bodyUsed, TypeError, "Can't read from request/response body more than once.");
   bodyUsed = true;
-  KJ_IF_SOME(b, bodyBytes) {
-    auto out = kj::mv(b);
-    bodyBytes = kj::none;
-    return out;
+  KJ_IF_SOME(s, bodyStorage) {
+    KJ_IF_SOME(b, s.tryGet<kj::Array<kj::byte>>()) {
+      auto out = kj::mv(b);
+      bodyStorage = kj::none;
+      return out;
+    }
   }
   return kj::heapArray<kj::byte>(0);
 }
 
 jsg::Promise<kj::String> Body::text(jsg::Lock& js) {
-  auto data = consumeBody(js);
+  KJ_IF_SOME(stream, tryTakeStream(js)) {
+    auto abPromise = esp32::consumeReadableStreamToArrayBuffer(js, stream);
+    auto mapper = js.makeNativeCallback([](jsg::Lock& cbJs, int argc, JSValueConst* argv) -> JSValue {
+      JSContext* ctx = cbJs.getContext();
+      if (argc < 1 || !JS_IsArrayBuffer(argv[0])) {
+        return JS_NewString(ctx, "");
+      }
+      size_t len = 0;
+      uint8_t* ptr = JS_GetArrayBuffer(ctx, &len, argv[0]);
+      return JS_NewStringLen(ctx, ptr ? reinterpret_cast<const char*>(ptr) : "", len);
+    });
+    JSValue next = chainPromiseThen(js, kj::mv(abPromise), kj::mv(mapper));
+    return jsg::Promise<kj::String>(jsg::Value(js.getContext(), next, true));
+  }
+  auto data = consumeBufferedBody(js);
   auto str = kj::heapString(reinterpret_cast<const char*>(data.begin()), data.size());
   return js.resolvedPromise<kj::String>(kj::mv(str));
 }
 
 jsg::Promise<jsg::JsValue> Body::json(jsg::Lock& js) {
-  auto data = consumeBody(js);
-  kj::StringPtr ptr(reinterpret_cast<const char*>(data.begin()), data.size());
-  auto val = js.jsonParse(ptr);
+  KJ_IF_SOME(stream, tryTakeStream(js)) {
+    auto abPromise = esp32::consumeReadableStreamToArrayBuffer(js, stream);
+    auto mapper = js.makeNativeCallback([](jsg::Lock& cbJs, int argc, JSValueConst* argv) -> JSValue {
+      JSContext* ctx = cbJs.getContext();
+      size_t len = 0;
+      uint8_t* ptr = (argc >= 1 && JS_IsArrayBuffer(argv[0]))
+          ? JS_GetArrayBuffer(ctx, &len, argv[0])
+          : nullptr;
+      auto jsonStr = kj::heapString(ptr ? reinterpret_cast<const char*>(ptr) : "", len);
+      return JS_ParseJSON(ctx, jsonStr.cStr(), jsonStr.size(), "<json>");
+    });
+    JSValue next = chainPromiseThen(js, kj::mv(abPromise), kj::mv(mapper));
+    return jsg::Promise<jsg::JsValue>(jsg::Value(js.getContext(), next, true));
+  }
+  auto data = consumeBufferedBody(js);
+  auto jsonStr = kj::heapString(reinterpret_cast<const char*>(data.begin()), data.size());
+  auto val = js.jsonParse(jsonStr);
   return js.resolvedPromise<jsg::JsValue>(kj::mv(val));
 }
 
 jsg::Promise<jsg::JsValue> Body::arrayBuffer(jsg::Lock& js) {
-  auto data = consumeBody(js);
+  KJ_IF_SOME(stream, tryTakeStream(js)) {
+    auto abPromise = esp32::consumeReadableStreamToArrayBuffer(js, stream);
+    return jsg::Promise<jsg::JsValue>(jsg::Value(js.getContext(), abPromise.raw(), false));
+  }
+  auto data = consumeBufferedBody(js);
   return js.resolvedPromise<jsg::JsValue>(js.arrayBuffer(data.asPtr()));
 }
 
 jsg::Promise<jsg::JsValue> Body::bytes(jsg::Lock& js) {
-  auto data = consumeBody(js);
+  KJ_IF_SOME(stream, tryTakeStream(js)) {
+    auto abPromise = esp32::consumeReadableStreamToArrayBuffer(js, stream);
+    auto mapper = js.makeNativeCallback([](jsg::Lock& cbJs, int argc, JSValueConst* argv) -> JSValue {
+      JSContext* ctx = cbJs.getContext();
+      size_t len = 0;
+      uint8_t* ptr = (argc >= 1 && JS_IsArrayBuffer(argv[0]))
+          ? JS_GetArrayBuffer(ctx, &len, argv[0])
+          : nullptr;
+      return JS_NewUint8ArrayCopy(ctx, ptr, len);
+    });
+    JSValue next = chainPromiseThen(js, kj::mv(abPromise), kj::mv(mapper));
+    return jsg::Promise<jsg::JsValue>(jsg::Value(js.getContext(), next, true));
+  }
+  auto data = consumeBufferedBody(js);
   return js.resolvedPromise<jsg::JsValue>(js.uint8Array(data.asPtr()));
 }
 
 jsg::Promise<jsg::Ref<Blob>> Body::blob(jsg::Lock& js) {
-  auto data = consumeBody(js);
+  KJ_IF_SOME(stream, tryTakeStream(js)) {
+    auto abPromise = esp32::consumeReadableStreamToArrayBuffer(js, stream);
+    auto ctCopy = kj::str(bodyContentType);
+    auto mapper = js.makeNativeCallback(
+        [ct = kj::mv(ctCopy)](jsg::Lock& cbJs, int argc, JSValueConst* argv) -> JSValue {
+          JSContext* ctx = cbJs.getContext();
+          if (argc < 1 || !JS_IsArrayBuffer(argv[0])) {
+            return jsg::toQuickJs(cbJs, cbJs.alloc<Blob>(kj::str(ct)));
+          }
+          size_t len = 0;
+          JS_GetArrayBuffer(ctx, &len, argv[0]);
+          if (len == 0) {
+            return jsg::toQuickJs(cbJs, cbJs.alloc<Blob>(kj::str(ct)));
+          }
+          jsg::JsArrayBuffer ab(ctx, argv[0], false);
+          return jsg::toQuickJs(
+              cbJs, cbJs.alloc<Blob>(cbJs, jsg::JsBufferSource(ab), kj::str(ct)));
+        });
+    JSValue next = chainPromiseThen(js, kj::mv(abPromise), kj::mv(mapper));
+    return jsg::Promise<jsg::Ref<Blob>>(jsg::Value(js.getContext(), next, true));
+  }
+  auto data = consumeBufferedBody(js);
   auto type = kj::str(bodyContentType);
   if (data.size() == 0) {
     return js.resolvedPromise<jsg::Ref<Blob>>(js.alloc<Blob>(kj::mv(type)));
@@ -196,7 +343,7 @@ jsg::Ref<Request> Request::constructor(
       method = req->method;
       url = kj::str(req->url);
       headers = req->headers->clone(js);
-      body = req->cloneBody();
+      body = req->cloneBody(js);
       inputSignal = req->signal.addRef();
     }
   }
@@ -230,7 +377,7 @@ jsg::Ref<Request> Request::constructor(
       KJ_CASE_ONEOF(req, jsg::Ref<Request>) {
         method = req->method;
         headers = req->headers->clone(js);
-        body = req->cloneBody();
+        body = req->cloneBody(js);
         inputSignal = req->signal.addRef();
       }
     }
@@ -246,8 +393,8 @@ jsg::Ref<Request> Request::constructor(
 }
 
 jsg::Ref<Request> Request::clone(jsg::Lock& js) {
-  JSG_REQUIRE(!bodyUsed, TypeError, "Cannot clone a Request whose body has already been used.");
-  return js.alloc<Request>(js, method, url, headers->clone(js), cloneBody(),
+  JSG_REQUIRE(!getBodyUsed(js), TypeError, "Cannot clone a Request whose body has already been used.");
+  return js.alloc<Request>(js, method, url, headers->clone(js), cloneBody(js),
       AbortSignal::any(js, kj::arr(signal.addRef())));
 }
 
@@ -367,12 +514,12 @@ jsg::Ref<Response> Response::json_(
 }
 
 jsg::Ref<Response> Response::clone(jsg::Lock& js) {
-  JSG_REQUIRE(!bodyUsed, TypeError, "Cannot clone a Response whose body has already been used.");
+  JSG_REQUIRE(!getBodyUsed(js), TypeError, "Cannot clone a Response whose body has already been used.");
   kj::Maybe<kj::String> st;
   KJ_IF_SOME(s, statusText) {
     st = kj::str(s);
   }
-  return js.alloc<Response>(js, statusCode, kj::mv(st), headers->clone(js), cloneBody());
+  return js.alloc<Response>(js, statusCode, kj::mv(st), headers->clone(js), cloneBody(js));
 }
 
 kj::StringPtr Response::getStatusText() const {
@@ -398,13 +545,21 @@ kj::Promise<void> Response::send(
   kj::HttpHeaders outHeaders(headerTable);
   headers->shallowCopyTo(outHeaders);
 
-  if (isNullBodyStatus(statusCode) || bodyBytes == kj::none) {
+  if (isNullBodyStatus(statusCode) || bodyStorage == kj::none) {
     auto stream = outer.send(
         static_cast<uint>(statusCode), getReasonPhrase(), outHeaders, uint64_t{0});
     return kj::READY_NOW;
   }
 
-  auto data = consumeBody(js);
+  // Streaming body: send headers with unknown length (chunked transfer) and pump chunks live.
+  KJ_IF_SOME(rs, tryTakeStream(js)) {
+    auto outStream = outer.send(
+        static_cast<uint>(statusCode), getReasonPhrase(), outHeaders, kj::none);
+    return esp32::pumpReadableStreamToKj(
+        js, kj::mv(rs), kj::mv(outStream), IoContext::current());
+  }
+
+  auto data = consumeBufferedBody(js);
   auto stream = outer.send(
       static_cast<uint>(statusCode), getReasonPhrase(), outHeaders, static_cast<uint64_t>(data.size()));
   auto bytesPtr = data.asPtr();

@@ -6,6 +6,8 @@ idf_component_register(
         # Generated Cap'n Proto schemas from real workerd .capnp files
         "${GEN_DIR}/workerd/io/compatibility-date.capnp.c++"
         "${GEN_DIR}/workerd/io/outcome.capnp.c++"
+        # Precompiled QuickJS-NG bytecode from real upstream src/per_isolate/ webstreams
+        "${GEN_DIR}/per_isolate/webstreams-bundle.c++"
         # Real workerd JSG + QuickJS-NG backend
         "${WORKERD_SRC}/workerd/jsg/exception.c++"
         "${WORKERD_SRC}/workerd/jsg/url.c++"
@@ -24,6 +26,7 @@ idf_component_register(
         # ESP32 platform & slim runtime adapters
         "${WORKERD_SRC}/workerd/esp32/esp-event-port.c++"
         "${WORKERD_SRC}/workerd/esp32/esp-io-context.c++"
+        "${WORKERD_SRC}/workerd/esp32/esp-streams.c++"
         "${WORKERD_SRC}/workerd/esp32/esp-http.c++"
         "${WORKERD_SRC}/workerd/esp32/esp-worker.c++"
         "${WORKERD_SRC}/workerd/esp32/esp-http-server.c++"

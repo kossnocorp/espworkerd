@@ -67,4 +67,7 @@ echo "Generating Cap'n Proto C++ schemas into ${GEN_DIR}..."
   "${THIRD_PARTY}/capnp-cpp/src/capnp/compat/byte-stream.capnp" \
   "${THIRD_PARTY}/capnp-cpp/src/capnp/compat/http-over-capnp.capnp"
 
+# Generate QuickJS-NG bytecode bundle from real upstream src/per_isolate/ webstreams TypeScript.
+"${SCRIPT_DIR}/tools/gen-per-isolate-bootstrap.sh"
+
 echo "Dependencies and generated schemas ready."

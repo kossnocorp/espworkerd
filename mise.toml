@@ -1,0 +1,547 @@
+# espworkerd — mise bootstrap & task runner
+#
+# Quick start on a fresh machine:
+#   mise trust
+#   mise bootstrap
+#   mise run test
+#   mise run build -t s3
+#   mise run flash -m
+#   mise run deploy ./my-worker.js -H espworkerd-s3-cf94
+
+[env]
+IDF_PATH = "{{ get_env(name='IDF_PATH', default=xdg_data_home ~ '/esp-idf') }}"
+IDF_TOOLS_PATH = "{{ get_env(name='IDF_TOOLS_PATH', default=xdg_data_home ~ '/espressif') }}"
+
+[tools]
+# Node 22.18+ provides node:module stripTypeScriptTypes used by esp32/tools/gen-per-isolate-bootstrap.sh
+node = "22"
+python = "3.13"
+cmake = "latest"
+ninja = "latest"
+ccache = "latest"
+
+# Bootstrap ####################################################################
+
+[bootstrap.packages]
+# macOS (Homebrew)
+"brew:dfu-util" = { os = "macos" }
+
+# Debian / Ubuntu (apt)
+"apt:dfu-util" = { os = "linux" }
+"apt:libffi-dev" = { os = "linux" }
+"apt:libssl-dev" = { os = "linux" }
+"apt:libusb-1.0-0" = { os = "linux" }
+"apt:curl" = { os = "linux" }
+"apt:unzip" = { os = "linux" }
+"apt:git" = { os = "linux" }
+
+[bootstrap.repos]
+"{{ xdg_data_home }}/esp-idf" = { url = "https://github.com/espressif/esp-idf.git", ref = "v5.5.6", depth = 1, submodules = true }
+
+[tasks.bootstrap]
+description = "Install ESP-IDF toolchains, Espressif QEMU, and fetch espworkerd third-party deps"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ ! -d "${IDF_PATH}/tools" ]; then
+  echo "ERROR: ESP-IDF not found at ${IDF_PATH}. Run 'mise bootstrap repos apply' first." >&2
+  exit 1
+fi
+
+# Install ESP-IDF toolchains + Python venv for S3/C3/C6 and Espressif QEMU (idempotent).
+if [ ! -d "${IDF_TOOLS_PATH}/tools/xtensa-esp-elf" ] \
+  || [ ! -d "${IDF_TOOLS_PATH}/tools/riscv32-esp-elf" ] \
+  || [ ! -d "${IDF_TOOLS_PATH}/python_env" ]; then
+  echo "Installing ESP-IDF toolchains & Python env into ${IDF_TOOLS_PATH} (esp32s3, esp32c3, esp32c6)..."
+  "${IDF_PATH}/install.sh" esp32s3,esp32c3,esp32c6
+else
+  echo "ESP-IDF toolchains already installed in ${IDF_TOOLS_PATH}."
+fi
+
+if [ ! -d "${IDF_TOOLS_PATH}/tools/qemu-xtensa" ]; then
+  echo "Installing Espressif QEMU (qemu-xtensa, qemu-riscv32)..."
+  python3 "${IDF_PATH}/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
+else
+  echo "Espressif QEMU already installed."
+fi
+
+./esp32/fetch-deps.sh
+'''
+
+# Deps #########################################################################
+
+[tasks.deps]
+description = "Fetch third-party C/C++ deps and regenerate Cap'n Proto schemas + Web Streams bytecode"
+usage = '''
+flag "--streams-only" help="Only regenerate the Web Streams QuickJS bytecode bundle"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${usage_streams_only:-false}" = "true" ]; then
+  ./esp32/tools/gen-per-isolate-bootstrap.sh
+else
+  ./esp32/fetch-deps.sh
+fi
+'''
+
+# Build ########################################################################
+
+[tasks.build]
+description = "Build espworkerd firmware for one or all ESP32 target profiles"
+usage = '''
+flag "-t --target <target>" default="all" env="ESPWORKERD_TARGET" help="Target board profile" {
+  choices "s3" "c3" "c6" "qemu" "all"
+}
+flag "--psram" negate="--no-psram" default=#true help="Enable Quad SPI PSRAM (s3 / qemu targets)"
+flag "--clean" help="Remove target build directory before configuring"
+flag "--menuconfig" help="Launch idf.py menuconfig for the selected target instead of building"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "${IDF_PATH}/export.sh" >/dev/null
+
+build_one() {
+  local target="$1"
+  local bdir idf_target defaults
+
+  case "${target}" in
+    s3)
+      bdir="build_s3"
+      idf_target="esp32s3"
+      if [ "${usage_psram:-true}" = "true" ]; then
+        defaults="sdkconfig.defaults;sdkconfig.psram"
+      else
+        defaults="sdkconfig.defaults"
+      fi
+      ;;
+    c3)
+      bdir="build_c3"
+      idf_target="esp32c3"
+      defaults="sdkconfig.defaults"
+      ;;
+    c6)
+      bdir="build_c6"
+      idf_target="esp32c6"
+      defaults="sdkconfig.defaults"
+      ;;
+    qemu)
+      bdir="build"
+      idf_target="esp32s3"
+      if [ "${usage_psram:-true}" = "true" ]; then
+        defaults="sdkconfig.defaults;sdkconfig.psram;sdkconfig.qemu"
+      else
+        defaults="sdkconfig.defaults;sdkconfig.qemu"
+      fi
+      ;;
+  esac
+
+  if [ "${usage_clean:-false}" = "true" ]; then
+    echo "Cleaning esp32/${bdir}..."
+    rm -rf "esp32/${bdir}"
+  fi
+
+  local idf_args=(
+    -C esp32
+    -B "esp32/${bdir}"
+    "-DIDF_TARGET=${idf_target}"
+    "-DSDKCONFIG=${PWD}/esp32/${bdir}/sdkconfig"
+    "-DSDKCONFIG_DEFAULTS=${defaults}"
+  )
+
+  if [ "${usage_menuconfig:-false}" = "true" ]; then
+    idf.py "${idf_args[@]}" menuconfig
+    return
+  fi
+
+  echo "=== Building espworkerd [${target}] (${idf_target}, ${defaults}) -> esp32/${bdir} ==="
+  idf.py "${idf_args[@]}" build
+}
+
+if [ "${usage_target?}" = "all" ]; then
+  if [ "${usage_menuconfig:-false}" = "true" ]; then
+    echo "ERROR: --menuconfig cannot be used with --target all" >&2
+    exit 1
+  fi
+  for t in qemu s3 c3 c6; do
+    build_one "${t}"
+  done
+  echo ""
+  echo "=== Firmware Size Summary (3 MB app partition) ==="
+  for entry in "qemu:build" "s3:build_s3" "c3:build_c3" "c6:build_c6"; do
+    name="${entry%%:*}"
+    dir="${entry##*:}"
+    bin="esp32/${dir}/espworkerd.bin"
+    if [ -f "${bin}" ]; then
+      sz=$(wc -c < "${bin}" | tr -d ' ')
+      mb=$(awk "BEGIN {printf \"%.2f\", ${sz}/1048576}")
+      pct=$(awk "BEGIN {printf \"%.0f\", (3145728-${sz})*100/3145728}")
+      printf "  %-6s  %s MB  (%s%% free)  %s\n" "${name}" "${mb}" "${pct}" "${bin}"
+    fi
+  done
+else
+  build_one "${usage_target?}"
+fi
+'''
+
+# Test #########################################################################
+
+[tasks.test]
+description = "Run espworkerd host unit checkpoints and/or live ESP32-S3 QEMU E2E tests"
+usage = '''
+arg "[suite]" default="host" help="Test suite to run" {
+  choices "host" "qemu" "all"
+}
+flag "-c --checkpoint <name>" help="Run a single host checkpoint" {
+  choices "checkpoint0" "checkpoint1" "checkpoint2" "checkpoint_m2_1" "checkpoint_m2_2" "checkpoint_m2_3" "checkpoint_m3_1" "checkpoint_m4"
+}
+flag "--clean" help="Remove esp32/host_build before building host tests"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+run_host() {
+  if [ "${usage_clean:-false}" = "true" ]; then
+    rm -rf esp32/host_build
+  fi
+  cmake -S esp32/host_test -B esp32/host_build -G Ninja
+  if [ -n "${usage_checkpoint:-}" ]; then
+    cmake --build esp32/host_build --target "${usage_checkpoint}" -j
+    "./esp32/host_build/${usage_checkpoint}"
+  else
+    cmake --build esp32/host_build -j
+    for t in checkpoint0 checkpoint1 checkpoint2 checkpoint_m2_1 checkpoint_m2_2 checkpoint_m2_3 checkpoint_m3_1 checkpoint_m4; do
+      "./esp32/host_build/${t}"
+    done
+  fi
+}
+
+run_qemu() {
+  # shellcheck disable=SC1091
+  source "${IDF_PATH}/export.sh" >/dev/null
+
+  if [ ! -f esp32/build/espworkerd.bin ]; then
+    mise run build -t qemu
+  fi
+
+  esptool.py --chip esp32s3 merge_bin --fill-flash-size 4MB \
+    -o esp32/build/qemu_flash_test.bin \
+    --flash_mode dio --flash_size 4MB \
+    0x0 esp32/build/bootloader/bootloader.bin \
+    0x8000 esp32/build/partition_table/partition-table.bin \
+    0x10000 esp32/build/espworkerd.bin
+
+  python3 - <<'PY'
+import json, os, subprocess, time, urllib.error, urllib.request
+
+FLASH = "esp32/build/qemu_flash_test.bin"
+WPORT, APORT = 18081, 18788
+
+def start_qemu(log_path):
+    f = open(log_path, "wb")
+    p = subprocess.Popen([
+        "qemu-system-xtensa", "-nographic", "-machine", "esp32s3", "-m", "2M",
+        "-drive", f"file={FLASH},if=mtd,format=raw",
+        "-nic", f"user,model=open_eth,hostfwd=tcp:127.0.0.1:{WPORT}-:80,hostfwd=tcp:127.0.0.1:{APORT}-:8787",
+    ], stdout=f, stderr=subprocess.STDOUT)
+    return p, f
+
+def wait_ready(log_path, timeout=45):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if os.path.exists(log_path):
+            txt = open(log_path, "rb").read().decode("utf-8", "replace")
+            if "READY! Worker on" in txt:
+                time.sleep(0.5)
+                return txt
+        time.sleep(0.3)
+    raise RuntimeError("QEMU timed out waiting for READY")
+
+def req(port, path, method="GET", data=None, timeout=15):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method)
+    if data is not None:
+        r.add_header("Content-Type", "text/javascript; charset=utf-8")
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+
+p1, f1 = start_qemu("esp32/build/qemu_test_boot1.log")
+try:
+    wait_ready("esp32/build/qemu_test_boot1.log")
+    st, body = req(WPORT, "/")
+    assert st == 200 and body == "Hello from ESP32!", (st, body)
+    st, sbody = req(APORT, "/status")
+    sj = json.loads(sbody)
+    assert st == 200 and sj["runtime"] == "espworkerd-s3" and sj["spiffsMounted"], sj
+    st, _ = req(APORT, "/worker", "PUT", b"export default { broken;")
+    assert st == 400, st
+    v2 = b'export default { fetch(req, env) { return Response.json({ ok: true, id: env.BOARD_ID }); } };'
+    st, ubody = req(APORT, "/worker", "PUT", v2)
+    assert st == 200 and json.loads(ubody)["source"] == "flash", (st, ubody)
+    st, rbody = req(WPORT, "/")
+    assert st == 200 and json.loads(rbody)["ok"] is True, (st, rbody)
+    print("[PASS] QEMU boot 1: built-in, /status, bad-syntax reject, live PUT /worker hot-reload")
+finally:
+    p1.terminate(); p1.wait(timeout=5); f1.close()
+
+p2, f2 = start_qemu("esp32/build/qemu_test_boot2.log")
+try:
+    wait_ready("esp32/build/qemu_test_boot2.log")
+    st, rbody = req(WPORT, "/")
+    assert st == 200 and json.loads(rbody)["ok"] is True, (st, rbody)
+    st, dbody = req(APORT, "/worker", "DELETE")
+    assert st == 200 and json.loads(dbody)["source"] == "builtin", (st, dbody)
+    print("[PASS] QEMU boot 2: SPIFFS persistence across cold reboot + DELETE /worker revert")
+finally:
+    p2.terminate(); p2.wait(timeout=5); f2.close()
+PY
+}
+
+case "${usage_suite?}" in
+  host) run_host ;;
+  qemu) run_qemu ;;
+  all)  run_host; run_qemu ;;
+esac
+'''
+
+# Flash & Monitor ##############################################################
+
+[tasks.flash]
+description = "Build (unless --no-build) and flash espworkerd firmware to an ESP32 board over USB"
+usage = '''
+arg "[target]" env="ESPWORKERD_TARGET" help="Target chip (auto-detected from connected board if omitted)" {
+  choices "s3" "c3" "c6"
+}
+flag "-p --port <port>" env="ESPPORT" help="Serial port (auto-detected if omitted)"
+flag "-b --baud <baud>" default="460800" help="Flash baud rate"
+flag "--no-build" help="Flash existing binary without rebuilding first"
+flag "--no-reset" help="Use --before=no_reset (if chip was manually put in download mode via BOOT+RST)"
+flag "--erase-storage" help="Also erase the 960 KB SPIFFS storage partition (wipes saved worker.js)"
+flag "-m --monitor" help="Attach serial monitor after flashing"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "${IDF_PATH}/export.sh" >/dev/null
+
+port="${usage_port:-}"
+if [ -z "${port}" ]; then
+  for pat in /dev/cu.usbmodem* /dev/cu.SLAB_USBtoUART* /dev/cu.wchusbserial* /dev/ttyACM* /dev/ttyUSB*; do
+    # shellcheck disable=SC2086
+    for match in ${pat}; do
+      if [ -e "${match}" ]; then
+        port="${match}"
+        break 2
+      fi
+    done
+  done
+fi
+if [ -z "${port}" ]; then
+  echo "ERROR: No ESP32 serial port found. Plug in the board or pass --port <dev>." >&2
+  exit 1
+fi
+
+before="default_reset"
+if [ "${usage_no_reset:-false}" = "true" ]; then
+  before="no_reset"
+fi
+
+target="${usage_target:-}"
+if [ -z "${target}" ]; then
+  echo "Detecting connected ESP32 chip on ${port}..."
+  probe_out=$(esptool.py --chip auto -p "${port}" --before="${before}" --after=no_reset chip_id 2>&1) || {
+    echo "${probe_out}" >&2
+    echo "ERROR: Could not auto-detect chip on ${port}. Pass an explicit target (s3, c3, c6)." >&2
+    exit 1
+  }
+  # Chip is now already sitting in bootloader/stub mode, so the next esptool call needs no reset.
+  before="no_reset"
+  case "${probe_out}" in
+    *ESP32-S3*) target="s3"; chip_label="ESP32-S3" ;;
+    *ESP32-C3*) target="c3"; chip_label="ESP32-C3" ;;
+    *ESP32-C6*) target="c6"; chip_label="ESP32-C6" ;;
+    *)
+      echo "${probe_out}" >&2
+      echo "ERROR: Unsupported or unrecognized chip on ${port}. Expected ESP32-S3, ESP32-C3, or ESP32-C6." >&2
+      exit 1
+      ;;
+  esac
+  echo "Detected ${chip_label} on ${port}."
+fi
+
+if [ "${usage_no_build:-false}" != "true" ]; then
+  mise run build -t "${target}"
+fi
+
+case "${target}" in
+  s3) chip="esp32s3"; bdir="esp32/build_s3" ;;
+  c3) chip="esp32c3"; bdir="esp32/build_c3" ;;
+  c6) chip="esp32c6"; bdir="esp32/build_c6" ;;
+esac
+
+echo "Flashing ${bdir}/espworkerd.bin (${chip}) to ${port} at ${usage_baud?} baud..."
+if [ "${usage_erase_storage:-false}" = "true" ]; then
+  esptool.py --chip "${chip}" -p "${port}" -b "${usage_baud?}" \
+    --before="${before}" --after=no_reset \
+    erase_region 0x310000 0xF0000
+  before="no_reset"
+fi
+
+esptool.py --chip "${chip}" -p "${port}" -b "${usage_baud?}" \
+  --before="${before}" --after=hard_reset \
+  write_flash --flash_mode dio --flash_freq 80m --flash_size 4MB \
+  0x0 "${bdir}/bootloader/bootloader.bin" \
+  0x8000 "${bdir}/partition_table/partition-table.bin" \
+  0x10000 "${bdir}/espworkerd.bin"
+
+if [ "${usage_monitor:-false}" = "true" ]; then
+  exec idf.py -C esp32 -B "${bdir}" -p "${port}" monitor
+fi
+'''
+
+[tasks.monitor]
+description = "Attach idf.py serial monitor to a connected ESP32 board"
+usage = '''
+flag "-t --target <target>" default="s3" env="ESPWORKERD_TARGET" help="Target build directory for ELF symbol decoding" {
+  choices "s3" "c3" "c6"
+}
+flag "-p --port <port>" env="ESPPORT" help="Serial port (auto-detected if omitted)"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "${IDF_PATH}/export.sh" >/dev/null
+
+case "${usage_target?}" in
+  s3) bdir="esp32/build_s3" ;;
+  c3) bdir="esp32/build_c3" ;;
+  c6) bdir="esp32/build_c6" ;;
+esac
+
+port="${usage_port:-}"
+if [ -z "${port}" ]; then
+  for pat in /dev/cu.usbmodem* /dev/cu.SLAB_USBtoUART* /dev/cu.wchusbserial* /dev/ttyACM* /dev/ttyUSB*; do
+    for match in ${pat}; do
+      if [ -e "${match}" ]; then
+        port="${match}"
+        break 2
+      fi
+    done
+  done
+fi
+if [ -z "${port}" ]; then
+  echo "ERROR: No ESP32 serial port found. Pass --port <dev>." >&2
+  exit 1
+fi
+
+exec idf.py -C esp32 -B "${bdir}" -p "${port}" monitor
+'''
+
+# Deploy #######################################################################
+
+[tasks.deploy]
+description = "Upload and hot-reload a worker.js ES module to a live board over HTTP (:8787)"
+usage = '''
+arg "<file>" help="Path to ES module worker.js file"
+flag "-H --host <host>" env="ESPWORKERD_HOST" required=#true help="Board IP or hostname (e.g. espworkerd-s3-cf94 or 192.168.1.42)"
+flag "--port <port>" default="8787" env="ESPWORKERD_ADMIN_PORT" help="Admin Studio port"
+flag "--status" help="Print board /status JSON after deploying"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+file="${usage_file?}"
+if [ ! -f "${file}" ]; then
+  echo "ERROR: Worker file not found: ${file}" >&2
+  exit 1
+fi
+
+base="http://${usage_host?}:${usage_port?}"
+echo "Deploying ${file} -> ${base}/worker ..."
+resp=$(curl -sS -w "\n%{http_code}" -X PUT \
+  -H "Content-Type: text/javascript; charset=utf-8" \
+  --data-binary "@${file}" \
+  "${base}/worker")
+
+http_code="${resp##*$'\n'}"
+body="${resp%$'\n'*}"
+echo "${body}"
+
+if [ "${http_code}" -lt 200 ] || [ "${http_code}" -ge 300 ]; then
+  echo "ERROR: Deploy failed (HTTP ${http_code})" >&2
+  exit 1
+fi
+
+if [ "${usage_status:-false}" = "true" ]; then
+  echo "--- /status ---"
+  curl -fsS "${base}/status"
+  echo ""
+fi
+'''
+
+[tasks."deploy:reset"]
+description = "Delete persisted /spiffs/worker.js and revert a live board to its built-in Worker"
+usage = '''
+flag "-H --host <host>" env="ESPWORKERD_HOST" required=#true help="Board IP or hostname (e.g. espworkerd-s3-cf94 or 192.168.1.42)"
+flag "--port <port>" default="8787" env="ESPWORKERD_ADMIN_PORT" help="Admin Studio port"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+base="http://${usage_host?}:${usage_port?}"
+echo "Reverting ${base}/worker to built-in default..."
+curl -fsS -X DELETE "${base}/worker"
+echo ""
+'''
+
+# QEMU #########################################################################
+
+[tasks.qemu]
+description = "Boot espworkerd interactively in ESP32-S3 QEMU with :80 and :8787 port forwarding"
+usage = '''
+flag "--worker-port <port>" default="18080" help="Host TCP port forwarded to guest Worker (:80)"
+flag "--admin-port <port>" default="18787" help="Host TCP port forwarded to guest Admin Studio (:8787)"
+flag "--fresh" help="Rebuild the 4 MB QEMU flash image (wipes emulated SPIFFS/NVS)"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "${IDF_PATH}/export.sh" >/dev/null
+
+if [ ! -f esp32/build/espworkerd.bin ]; then
+  mise run build -t qemu
+fi
+
+flash_img="esp32/build/qemu_flash.bin"
+if [ "${usage_fresh:-false}" = "true" ] || [ ! -f "${flash_img}" ] || [ esp32/build/espworkerd.bin -nt "${flash_img}" ]; then
+  echo "Building 4 MB QEMU flash image -> ${flash_img}..."
+  esptool.py --chip esp32s3 merge_bin --fill-flash-size 4MB \
+    -o "${flash_img}" \
+    --flash_mode dio --flash_size 4MB \
+    0x0 esp32/build/bootloader/bootloader.bin \
+    0x8000 esp32/build/partition_table/partition-table.bin \
+    0x10000 esp32/build/espworkerd.bin
+fi
+
+echo "Starting ESP32-S3 QEMU (Worker: http://127.0.0.1:${usage_worker_port?}/  Studio: http://127.0.0.1:${usage_admin_port?}/)"
+echo "Press Ctrl-A then X to exit QEMU."
+exec qemu-system-xtensa -nographic -machine esp32s3 -m 2M \
+  -drive "file=${flash_img},if=mtd,format=raw" \
+  -nic "user,model=open_eth,hostfwd=tcp:127.0.0.1:${usage_worker_port?}-:80,hostfwd=tcp:127.0.0.1:${usage_admin_port?}-:8787"
+'''

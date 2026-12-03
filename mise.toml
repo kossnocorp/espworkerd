@@ -11,6 +11,9 @@
 [env]
 IDF_PATH = "{{ get_env(name='IDF_PATH', default=xdg_data_home ~ '/esp-idf') }}"
 IDF_TOOLS_PATH = "{{ get_env(name='IDF_TOOLS_PATH', default=xdg_data_home ~ '/espressif') }}"
+# Inject the OS native certificate trust store into mise's standalone Python
+# (handles macOS System Keychain / corporate TLS proxy CAs and Linux CA paths).
+PYTHONPATH = "{% set d = config_root ~ '/esp32/tools/python-truststore' %}{% set p = get_env(name='PYTHONPATH', default='') %}{% if p == '' %}{{ d }}{% elif d in p | split(pat=':') %}{{ p }}{% else %}{{ d }}:{{ p }}{% endif %}"
 
 [tools]
 # Node 22.18+ provides node:module stripTypeScriptTypes used by esp32/tools/gen-per-isolate-bootstrap.sh
@@ -52,14 +55,15 @@ fi
 # Install ESP-IDF toolchains + Python venv for S3/C3/C6 and Espressif QEMU (idempotent).
 if [ ! -d "${IDF_TOOLS_PATH}/tools/xtensa-esp-elf" ] \
   || [ ! -d "${IDF_TOOLS_PATH}/tools/riscv32-esp-elf" ] \
-  || [ ! -d "${IDF_TOOLS_PATH}/python_env" ]; then
+  || ! python3 "${IDF_PATH}/tools/idf_tools.py" check-python-dependencies >/dev/null 2>&1; then
   echo "Installing ESP-IDF toolchains & Python env into ${IDF_TOOLS_PATH} (esp32s3, esp32c3, esp32c6)..."
   "${IDF_PATH}/install.sh" esp32s3,esp32c3,esp32c6
 else
   echo "ESP-IDF toolchains already installed in ${IDF_TOOLS_PATH}."
 fi
 
-if [ ! -d "${IDF_TOOLS_PATH}/tools/qemu-xtensa" ]; then
+if [ ! -d "${IDF_TOOLS_PATH}/tools/qemu-xtensa" ] \
+  || [ ! -d "${IDF_TOOLS_PATH}/tools/qemu-riscv32" ]; then
   echo "Installing Espressif QEMU (qemu-xtensa, qemu-riscv32)..."
   python3 "${IDF_PATH}/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
 else
@@ -144,6 +148,13 @@ build_one() {
   if [ "${usage_clean:-false}" = "true" ]; then
     echo "Cleaning esp32/${bdir}..."
     rm -rf "esp32/${bdir}"
+  elif [ -f "esp32/${bdir}/CMakeCache.txt" ] \
+    && ! grep -qx "CMAKE_HOME_DIRECTORY:INTERNAL=${PWD}/esp32" "esp32/${bdir}/CMakeCache.txt"; then
+    echo "Detected moved checkout in esp32/${bdir}/CMakeCache.txt; cleaning..."
+    rm -rf "esp32/${bdir}"
+  elif [ -d "esp32/${bdir}" ] && [ ! -f "esp32/${bdir}/CMakeCache.txt" ] && [ -f "esp32/${bdir}/build.ninja" ]; then
+    echo "Detected incomplete CMake cache in esp32/${bdir}; cleaning..."
+    rm -rf "esp32/${bdir}"
   fi
 
   local idf_args=(
@@ -208,6 +219,10 @@ set -euo pipefail
 
 run_host() {
   if [ "${usage_clean:-false}" = "true" ]; then
+    rm -rf esp32/host_build
+  elif [ -f esp32/host_build/CMakeCache.txt ] \
+    && ! grep -qx "CMAKE_HOME_DIRECTORY:INTERNAL=${PWD}/esp32/host_test" esp32/host_build/CMakeCache.txt; then
+    echo "Detected moved checkout in esp32/host_build/CMakeCache.txt; cleaning..."
     rm -rf esp32/host_build
   fi
   cmake -S esp32/host_test -B esp32/host_build -G Ninja

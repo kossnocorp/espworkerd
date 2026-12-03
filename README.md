@@ -26,7 +26,8 @@ Run these steps to build and deploy your worker:
 Install [mise](https://mise.jdx.dev/) and run:
 
 ```bash
-mise bootstrap
+MISE_IGNORED_CONFIG_PATHS="${MISE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/mise}" \
+  mise bootstrap
 ```
 
 It will install all necessary system and project dependencies.
@@ -58,7 +59,7 @@ Where `<target>` is one of:
 To flash espworkerd to an ESP32, run:
 
 ```bash
-mise flash --target <target>
+mise flash <target>
 ```
 
 Where `<target>` is one of:
@@ -73,7 +74,7 @@ Where `<target>` is one of:
 After flashing a board:
 
 1. Connect to its Wi-Fi (`espworkerd-<series>-setup-<id>`)
-2. Captive portal should open automatically. Alternatively open [192.168.4.1:8787](http://192.168.4.1:8787).
+2. Captive portal should open automatically. Alternatively open [http://192.168.4.1](http://192.168.4.1).
 3. Enter Wi-Fi credentials you want to connect the board to.
 4. Disconnect and visit the printed IP address to access the worker.
 

@@ -174,8 +174,10 @@ struct EspHttpServer::Impl {
   }
 
   void runWorkerLoop() {
-    ESP_LOGI(TAG, "Worker task started on core %d (free heap: %lu bytes)",
-        (int)xPortGetCoreID(), (unsigned long)esp_get_free_heap_size());
+    ESP_LOGI(TAG, "Worker task started on core %d (free internal: %lu bytes, PSRAM: %lu bytes)",
+        (int)xPortGetCoreID(),
+        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
     try {
       EspEventPort eventPort;
@@ -197,9 +199,12 @@ struct EspHttpServer::Impl {
       auto entrypoint = workerd::newEspWorkerEntrypoint(
           kj::atomicAddRef(*worker), eventPort.getTimer(), headerTable);
 
-      ESP_LOGI(TAG, "workerd Worker initialized! Free heap: %lu bytes (min: %lu)",
-          (unsigned long)esp_get_free_heap_size(),
-          (unsigned long)esp_get_minimum_free_heap_size());
+      ESP_LOGI(TAG,
+          "workerd Worker initialized! Free internal: %lu bytes (min: %lu), PSRAM: %lu bytes (JS limit: %lu bytes)",
+          (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+          (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+          (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+          (unsigned long)config.jsMemoryLimitBytes);
 
       workerReady = true;
       xSemaphoreGive(readySem);

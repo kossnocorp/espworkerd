@@ -5,7 +5,9 @@
 #include <workerd/jsg/quickjs/jsg-quickjs.h>
 
 #ifdef ESP_PLATFORM
+#include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <sdkconfig.h>
 #endif
 
 #include <cstdio>
@@ -59,6 +61,39 @@ JSValue jsConsoleLog(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv,
 #endif
   return JS_UNDEFINED;
 }
+
+#if defined(ESP_PLATFORM) && defined(CONFIG_SPIRAM)
+void* espPsramCalloc(void*, size_t count, size_t size) {
+  return heap_caps_calloc_prefer(
+      count, size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+void* espPsramMalloc(void*, size_t size) {
+  return heap_caps_malloc_prefer(
+      size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+void espPsramFree(void*, void* ptr) {
+  heap_caps_free(ptr);
+}
+
+void* espPsramRealloc(void*, void* ptr, size_t size) {
+  return heap_caps_realloc_prefer(
+      ptr, size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+size_t espPsramMallocUsableSize(const void* ptr) {
+  return ptr != nullptr ? heap_caps_get_allocated_size(const_cast<void*>(ptr)) : 0;
+}
+
+const JSMallocFunctions espPsramMallocFuncs = {
+    espPsramCalloc,
+    espPsramMalloc,
+    espPsramFree,
+    espPsramRealloc,
+    espPsramMallocUsableSize,
+};
+#endif
 
 }  // namespace
 
@@ -211,7 +246,15 @@ JsValue Value::getHandle(Lock& js) const {
 // -----------------------------------------------------------------------------
 
 IsolateBase::IsolateBase(size_t memoryLimitBytes, size_t maxStackBytes) {
+#if defined(ESP_PLATFORM) && defined(CONFIG_SPIRAM)
+  if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) {
+    rt = JS_NewRuntime2(&espPsramMallocFuncs, nullptr);
+  } else {
+    rt = JS_NewRuntime();
+  }
+#else
   rt = JS_NewRuntime();
+#endif
   KJ_ASSERT(rt != nullptr, "Failed to create QuickJS runtime");
   if (memoryLimitBytes > 0) {
     JS_SetMemoryLimit(rt, memoryLimitBytes);

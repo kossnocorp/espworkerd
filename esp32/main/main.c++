@@ -156,7 +156,9 @@ workerd::esp32::EspHttpServer* sServer = nullptr;
 
 extern "C" void app_main(void) {
   ESP_LOGI(TAG, "=== workerd on ESP32 (QuickJS-NG + KJ + esp_http_server) ===");
-  ESP_LOGI(TAG, "Free heap at boot: %lu bytes", (unsigned long)esp_get_free_heap_size());
+  ESP_LOGI(TAG, "Free heap at boot: internal %lu bytes, PSRAM %lu bytes",
+      (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+      (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
   esp_err_t ret = nvs_flash_init();
   if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -170,17 +172,21 @@ extern "C" void app_main(void) {
 
   initNetwork();
 
+  size_t psramFree = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+
   workerd::esp32::EspHttpServerConfig serverCfg;
   serverCfg.port = static_cast<uint16_t>(CONFIG_WORKERD_HTTP_PORT);
   serverCfg.workerModuleCode = kWorkerModule;
   serverCfg.workerModuleName = "worker.js"_kj;
-  serverCfg.jsMemoryLimitBytes = 192 * 1024;
+  serverCfg.jsMemoryLimitBytes = (psramFree >= 1024 * 1024) ? (1024 * 1024) : (192 * 1024);
   serverCfg.jsMaxStackBytes = 12 * 1024;
   serverCfg.workerTaskStackBytes = 24 * 1024;
 
   sServer = new workerd::esp32::EspHttpServer(serverCfg);
   ESP_ERROR_CHECK(sServer->start());
 
-  ESP_LOGI(TAG, "READY! Send GET / to receive 'Hello from ESP32!' (free heap: %lu bytes)",
-      (unsigned long)esp_get_free_heap_size());
+  ESP_LOGI(TAG,
+      "READY! Send GET / to receive 'Hello from ESP32!' (free internal: %lu bytes, PSRAM: %lu bytes)",
+      (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+      (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }

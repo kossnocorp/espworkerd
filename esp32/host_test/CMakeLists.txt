@@ -110,8 +110,10 @@ set(GEN_DIR "${CMAKE_CURRENT_LIST_DIR}/../generated")
 add_library(workerd_core STATIC
     "${GEN_DIR}/workerd/io/compatibility-date.capnp.c++"
     "${GEN_DIR}/workerd/io/outcome.capnp.c++"
+    "${WORKERD_SRC}/workerd/util/canceler.c++"
     "${WORKERD_SRC}/workerd/util/strings.c++"
     "${WORKERD_SRC}/workerd/jsg/url.c++"
+    "${WORKERD_SRC}/workerd/api/basics.c++"
     "${WORKERD_SRC}/workerd/api/blob.c++"
     "${WORKERD_SRC}/workerd/api/encoding.c++"
     "${WORKERD_SRC}/workerd/api/headers.c++"
@@ -137,3 +139,8 @@ add_executable(checkpoint_m2_1
     checkpoint_m2_1.c++
 )
 target_link_libraries(checkpoint_m2_1 PRIVATE workerd_core pthread m)
+
+add_executable(checkpoint_m2_2
+    checkpoint_m2_2.c++
+)
+target_link_libraries(checkpoint_m2_2 PRIVATE workerd_core pthread m)

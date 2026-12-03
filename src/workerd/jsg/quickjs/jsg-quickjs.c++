@@ -139,33 +139,86 @@ const JSMallocFunctions espPsramMallocFuncs = {
 // Exceptions
 // -----------------------------------------------------------------------------
 
-JSValue kjExceptionToQuickJs(JSContext* ctx, kj::Exception&& e) {
+JSValue kjExceptionToQuickJsValue(JSContext* ctx, kj::Exception&& e) {
+  auto makeErrorWithCtor = [&](const char* ctorName, kj::StringPtr body) -> JSValue {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, global, ctorName);
+    JS_FreeValue(ctx, global);
+    JSValue msgVal = JS_NewStringLen(ctx, body.begin(), body.size());
+    JSValue err = JS_UNDEFINED;
+    if (JS_IsConstructor(ctx, ctor)) {
+      err = JS_CallConstructor(ctx, ctor, 1, &msgVal);
+    } else {
+      err = JS_NewError(ctx);
+      JS_SetPropertyStr(ctx, err, "name", JS_NewString(ctx, ctorName));
+      JS_SetPropertyStr(ctx, err, "message", JS_DupValue(ctx, msgVal));
+    }
+    JS_FreeValue(ctx, msgVal);
+    JS_FreeValue(ctx, ctor);
+    return err;
+  };
+
+  auto makeDomException = [&](kj::ArrayPtr<const char> name, kj::ArrayPtr<const char> body) -> JSValue {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, global, "DOMException");
+    JS_FreeValue(ctx, global);
+    JSValue args[2] = {
+      JS_NewStringLen(ctx, body.begin(), body.size()),
+      JS_NewStringLen(ctx, name.begin(), name.size()),
+    };
+    JSValue err = JS_UNDEFINED;
+    if (JS_IsConstructor(ctx, ctor)) {
+      err = JS_CallConstructor(ctx, ctor, 2, args);
+    } else {
+      err = JS_NewError(ctx);
+      JS_SetPropertyStr(ctx, err, "name", JS_DupValue(ctx, args[1]));
+      JS_SetPropertyStr(ctx, err, "message", JS_DupValue(ctx, args[0]));
+    }
+    JS_FreeValue(ctx, args[0]);
+    JS_FreeValue(ctx, args[1]);
+    JS_FreeValue(ctx, ctor);
+    return err;
+  };
+
   auto desc = e.getDescription();
   auto info = tunneledErrorType(desc);
   if (info.isJsgError) {
     auto msg = info.message;
-    if (msg.startsWith("TypeError: "_kj)) {
-      auto body = msg.slice(11);
-      return JS_ThrowTypeError(ctx, "%.*s", static_cast<int>(body.size()), body.begin());
+    if (msg.startsWith("DOMException("_kj)) {
+      auto rest = msg.slice(13);
+      KJ_IF_SOME(closeIdx, rest.findFirst(')')) {
+        auto name = rest.slice(0, closeIdx);
+        auto after = rest.slice(closeIdx + 1);
+        if (after.startsWith(": "_kj)) {
+          after = after.slice(2);
+        } else if (after.startsWith(":"_kj)) {
+          after = after.slice(1);
+        }
+        return makeDomException(name, after);
+      }
+    } else if (msg.startsWith("TypeError: "_kj)) {
+      return makeErrorWithCtor("TypeError", msg.slice(11));
     } else if (msg.startsWith("RangeError: "_kj)) {
-      auto body = msg.slice(12);
-      return JS_ThrowRangeError(ctx, "%.*s", static_cast<int>(body.size()), body.begin());
+      return makeErrorWithCtor("RangeError", msg.slice(12));
     } else if (msg.startsWith("SyntaxError: "_kj)) {
-      auto body = msg.slice(13);
-      return JS_ThrowSyntaxError(ctx, "%.*s", static_cast<int>(body.size()), body.begin());
+      return makeErrorWithCtor("SyntaxError", msg.slice(13));
     } else if (msg.startsWith("Error: "_kj)) {
       auto body = msg.slice(7);
       JSValue err = JS_NewError(ctx);
       JS_SetPropertyStr(ctx, err, "message", JS_NewStringLen(ctx, body.begin(), body.size()));
-      return JS_Throw(ctx, err);
+      return err;
     }
     JSValue err = JS_NewError(ctx);
     JS_SetPropertyStr(ctx, err, "message", JS_NewStringLen(ctx, msg.begin(), msg.size()));
-    return JS_Throw(ctx, err);
+    return err;
   }
   JSValue err = JS_NewError(ctx);
   JS_SetPropertyStr(ctx, err, "message", JS_NewStringLen(ctx, desc.begin(), desc.size()));
-  return JS_Throw(ctx, err);
+  return err;
+}
+
+JSValue kjExceptionToQuickJs(JSContext* ctx, kj::Exception&& e) {
+  return JS_Throw(ctx, kjExceptionToQuickJsValue(ctx, kj::mv(e)));
 }
 
 kj::Exception quickJsValueToKjException(JSContext* ctx, JSValueConst exc) {
@@ -221,9 +274,23 @@ kj::Exception quickJsExceptionToKj(JSContext* ctx) {
 // -----------------------------------------------------------------------------
 
 Wrappable::~Wrappable() noexcept(false) {
+  KJ_IF_SOME(anchor, weakAnchor) {
+    anchor->ptr = nullptr;
+  }
+  weakAnchor = kj::none;
   // Wrapper must already be detached before C++ destruction.
   wrapper = JS_UNDEFINED;
   wrapperRt = nullptr;
+}
+
+kj::Own<Wrappable::WeakAnchor> Wrappable::getOrCreateWeakAnchor() {
+  KJ_IF_SOME(anchor, weakAnchor) {
+    return kj::addRef(*anchor);
+  }
+  auto anchor = kj::refcounted<WeakAnchor>(this);
+  auto copy = kj::addRef(*anchor);
+  weakAnchor = kj::mv(anchor);
+  return copy;
 }
 
 JSValue Wrappable::attachQuickJsWrapper(JSContext* ctx, JSClassID classId) {
@@ -235,6 +302,7 @@ JSValue Wrappable::attachQuickJsWrapper(JSContext* ctx, JSClassID classId) {
   JS_SetOpaque(obj, static_cast<Wrappable*>(this));
   wrapper = obj;  // weak (no JS_DupValue)
   wrapperRt = JS_GetRuntime(ctx);
+  jsgInitReflection();
   return obj;
 }
 
@@ -258,6 +326,18 @@ void Wrappable::detachQuickJsWrapper() {
 
 kj::String JsValue::toString(Lock& js) const {
   return Converter<kj::String>::unwrap(js, val);
+}
+
+kj::String JsValue::typeOf(Lock&) const {
+  if (ctx == nullptr || JS_IsUndefined(val)) return kj::str("undefined");
+  if (JS_IsNull(val)) return kj::str("object");
+  if (JS_IsBool(val)) return kj::str("boolean");
+  if (JS_IsNumber(val)) return kj::str("number");
+  if (JS_IsString(val)) return kj::str("string");
+  if (JS_IsSymbol(val)) return kj::str("symbol");
+  if (JS_IsBigInt(val)) return kj::str("bigint");
+  if (JS_IsFunction(ctx, val)) return kj::str("function");
+  return kj::str("object");
 }
 
 JsString JsString::create(Lock& js, kj::ArrayPtr<const char> utf8) {
@@ -653,6 +733,107 @@ Lock::~Lock() noexcept {
 Lock& Lock::from(JSContext* ctx) {
   KJ_ASSERT(currentLock != nullptr, "No active jsg::Lock on current thread");
   return *currentLock;
+}
+
+void Lock::logWarning(kj::StringPtr msg) {
+#ifdef ESP_PLATFORM
+  ESP_LOGW("workerd", "%.*s", static_cast<int>(msg.size()), msg.begin());
+#else
+  std::fprintf(stderr, "[workerd warn] %.*s\n", static_cast<int>(msg.size()), msg.begin());
+#endif
+}
+
+void Lock::reportError(const JsValue& exception) {
+  auto exc = quickJsValueToKjException(ctx, exception.raw());
+  auto desc = exc.getDescription();
+#ifdef ESP_PLATFORM
+  ESP_LOGE("workerd", "Uncaught error: %.*s", static_cast<int>(desc.size()), desc.begin());
+#else
+  std::fprintf(stderr, "[workerd error] %.*s\n", static_cast<int>(desc.size()), desc.begin());
+#endif
+}
+
+kj::Exception Lock::exceptionToKj(const JsValue& val) {
+  return quickJsValueToKjException(ctx, val.raw());
+}
+
+JsRef<JsValue> Lock::exceptionToJsValue(kj::Exception&& e) {
+  JSValue v = kjExceptionToQuickJsValue(ctx, kj::mv(e));
+  return JsRef<JsValue>(Value(ctx, v, true));
+}
+
+[[noreturn]] void Lock::throwException(const JsValue& val) {
+  JS_Throw(ctx, val.dup(ctx));
+  throw JsExceptionThrown();
+}
+
+[[noreturn]] void Lock::throwException(kj::Exception&& e) {
+  kjExceptionToQuickJs(ctx, kj::mv(e));
+  throw JsExceptionThrown();
+}
+
+JsValue Lock::domException(kj::StringPtr message, kj::StringPtr name) {
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue ctor = JS_GetPropertyStr(ctx, global, "DOMException");
+  JS_FreeValue(ctx, global);
+  JSValue args[2] = {
+    JS_NewStringLen(ctx, message.begin(), message.size()),
+    JS_NewStringLen(ctx, name.begin(), name.size()),
+  };
+  JSValue err = JS_UNDEFINED;
+  if (JS_IsConstructor(ctx, ctor)) {
+    err = JS_CallConstructor(ctx, ctor, 2, args);
+  } else {
+    err = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, err, "name", JS_DupValue(ctx, args[1]));
+    JS_SetPropertyStr(ctx, err, "message", JS_DupValue(ctx, args[0]));
+  }
+  JS_FreeValue(ctx, args[0]);
+  JS_FreeValue(ctx, args[1]);
+  JS_FreeValue(ctx, ctor);
+  if (JS_IsException(err)) throw JsExceptionThrown();
+  return JsValue(ctx, err, true);
+}
+
+void Lock::installDomException() {
+  static constexpr kj::StringPtr kDomExceptionJs = R"JS(
+    (() => {
+      if (typeof globalThis.DOMException === "function") return;
+      const CODES = {
+        IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
+        InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8,
+        NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11,
+        SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14,
+        InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18,
+        NetworkError: 19, AbortError: 20, URLMismatchError: 21,
+        QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24,
+        DataCloneError: 25,
+      };
+      class DOMException extends Error {
+        constructor(message = "", name = "Error") {
+          super(String(message));
+          this.name = String(name);
+          this.code = CODES[this.name] || 0;
+        }
+      }
+      for (const [k, v] of Object.entries({
+        INDEX_SIZE_ERR: 1, DOMSTRING_SIZE_ERR: 2, HIERARCHY_REQUEST_ERR: 3,
+        WRONG_DOCUMENT_ERR: 4, INVALID_CHARACTER_ERR: 5, NO_DATA_ALLOWED_ERR: 6,
+        NO_MODIFICATION_ALLOWED_ERR: 7, NOT_FOUND_ERR: 8, NOT_SUPPORTED_ERR: 9,
+        INUSE_ATTRIBUTE_ERR: 10, INVALID_STATE_ERR: 11, SYNTAX_ERR: 12,
+        INVALID_MODIFICATION_ERR: 13, NAMESPACE_ERR: 14, INVALID_ACCESS_ERR: 15,
+        VALIDATION_ERR: 16, TYPE_MISMATCH_ERR: 17, SECURITY_ERR: 18,
+        NETWORK_ERR: 19, ABORT_ERR: 20, URL_MISMATCH_ERR: 21,
+        QUOTA_EXCEEDED_ERR: 22, TIMEOUT_ERR: 23, INVALID_NODE_TYPE_ERR: 24,
+        DATA_CLONE_ERR: 25,
+      })) {
+        Object.defineProperty(DOMException, k, { value: v, enumerable: true });
+        Object.defineProperty(DOMException.prototype, k, { value: v, enumerable: true });
+      }
+      globalThis.DOMException = DOMException;
+    })();
+  )JS"_kj;
+  evalScript(kDomExceptionJs, "<dom-exception>"_kj);
 }
 
 void Lock::enqueueMicrotask(const JsValue& callback) {

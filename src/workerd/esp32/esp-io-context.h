@@ -13,11 +13,37 @@
 #include <kj/function.h>
 #include <kj/map.h>
 #include <kj/memory.h>
+#include <kj/mutex.h>
 #include <kj/refcount.h>
 #include <kj/time.h>
 #include <kj/timer.h>
 
+#include <atomic>
+
 namespace workerd {
+
+class IoContext;
+
+// Lightweight cross-context action router for WORKERD_ESP32 builds, matching the
+// interface used by real workerd::api::AbortSignal::RegistrationCell.
+class IoCrossContextExecutor {
+ public:
+  struct Liveness final: public kj::AtomicRefcounted {
+    mutable std::atomic<IoContext*> ctx;
+    explicit Liveness(IoContext* c): ctx(c) {}
+  };
+
+  explicit IoCrossContextExecutor(kj::Arc<Liveness> liveness): liveness(kj::mv(liveness)) {}
+
+  bool isCurrent() const;
+  bool isTargetDestroyed() const {
+    return liveness->ctx.load(std::memory_order_acquire) == nullptr;
+  }
+  bool tryExecute(kj::Function<void(jsg::Lock&)>&& action) const;
+
+ private:
+  kj::Arc<Liveness> liveness;
+};
 
 // Slim per-request I/O context for WORKERD_ESP32 builds.
 // Provides the same ambient `IoContext::current()` / `tryCurrent()`, timer scheduling,
@@ -115,7 +141,22 @@ class IoContext final: private kj::TaskSet::ErrorHandler {
       bool repeat,
       int64_t msDelay,
       jsg::Function<void()> function);
+  TimeoutId::NumberType setTimeoutInternal(
+      jsg::Function<void()> function, double msDelay, kj::StringPtr asyncTraceName = ""_kj);
   void clearTimeoutImpl(TimeoutId key);
+
+  IoCrossContextExecutor getCrossContextExecutor() const {
+    return IoCrossContextExecutor(liveness.addRef());
+  }
+
+  template <typename T>
+  kj::Own<T> addObject(kj::Own<T> obj) {
+    return kj::mv(obj);
+  }
+
+  void addTask(kj::Promise<void> task) {
+    ioTasks.add(kj::mv(task));
+  }
 
   void addWaitUntil(kj::Promise<void> task) {
     waitUntilTasks.add(kj::mv(task));
@@ -161,6 +202,8 @@ class IoContext final: private kj::TaskSet::ErrorHandler {
   CompatibilityFlags::Reader featureFlags;
   kj::Timer& timer;
   kj::Maybe<LockRunner> lockRunner;
+  kj::Arc<IoCrossContextExecutor::Liveness> liveness;
+  TimeoutId::Generator internalTimeoutIdGenerator;
   kj::HashMap<TimeoutId::ValueType, kj::Own<TimerEntry>> activeTimers;
   kj::TaskSet ioTasks;
   kj::TaskSet waitUntilTasks;

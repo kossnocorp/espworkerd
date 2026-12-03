@@ -167,11 +167,18 @@ Request::Request(jsg::Lock& js,
     kj::HttpMethod method,
     kj::StringPtr url,
     jsg::Ref<Headers> headers,
-    kj::Maybe<Body::ExtractedBody> body)
+    kj::Maybe<Body::ExtractedBody> body,
+    kj::Maybe<jsg::Ref<AbortSignal>> signal)
     : Body(kj::mv(body), *headers),
       method(method),
       url(kj::str(url)),
-      headers(kj::mv(headers)) {}
+      headers(kj::mv(headers)),
+      signal([&]() -> jsg::Ref<AbortSignal> {
+        KJ_IF_SOME(s, signal) {
+          return kj::mv(s);
+        }
+        return js.alloc<AbortSignal>();
+      }()) {}
 
 jsg::Ref<Request> Request::constructor(
     jsg::Lock& js, Info input, jsg::Optional<Initializer> init) {
@@ -179,6 +186,7 @@ jsg::Ref<Request> Request::constructor(
   kj::String url;
   jsg::Ref<Headers> headers = js.alloc<Headers>();
   kj::Maybe<Body::ExtractedBody> body = kj::none;
+  kj::Maybe<jsg::Ref<AbortSignal>> inputSignal = kj::none;
 
   KJ_SWITCH_ONEOF(input) {
     KJ_CASE_ONEOF(str, kj::String) {
@@ -189,6 +197,7 @@ jsg::Ref<Request> Request::constructor(
       url = kj::str(req->url);
       headers = req->headers->clone(js);
       body = req->cloneBody();
+      inputSignal = req->signal.addRef();
     }
   }
 
@@ -210,21 +219,36 @@ jsg::Ref<Request> Request::constructor(
             body = kj::none;
           }
         }
+        KJ_IF_SOME(sOpt, dict.signal) {
+          KJ_IF_SOME(s, sOpt) {
+            inputSignal = kj::mv(s);
+          } else {
+            inputSignal = kj::none;
+          }
+        }
       }
       KJ_CASE_ONEOF(req, jsg::Ref<Request>) {
         method = req->method;
         headers = req->headers->clone(js);
         body = req->cloneBody();
+        inputSignal = req->signal.addRef();
       }
     }
   }
 
-  return js.alloc<Request>(js, method, url, kj::mv(headers), kj::mv(body));
+  kj::Maybe<jsg::Ref<AbortSignal>> dependentSignal = kj::none;
+  KJ_IF_SOME(sig, inputSignal) {
+    dependentSignal = AbortSignal::any(js, kj::arr(kj::mv(sig)));
+  }
+
+  return js.alloc<Request>(
+      js, method, url, kj::mv(headers), kj::mv(body), kj::mv(dependentSignal));
 }
 
 jsg::Ref<Request> Request::clone(jsg::Lock& js) {
   JSG_REQUIRE(!bodyUsed, TypeError, "Cannot clone a Request whose body has already been used.");
-  return js.alloc<Request>(js, method, url, headers->clone(js), cloneBody());
+  return js.alloc<Request>(js, method, url, headers->clone(js), cloneBody(),
+      AbortSignal::any(js, kj::arr(signal.addRef())));
 }
 
 kj::ArrayPtr<const char> Request::getMethod() {
@@ -237,6 +261,10 @@ kj::StringPtr Request::getUrl() {
 
 jsg::Ref<Headers> Request::getHeaders(jsg::Lock& js) {
   return headers.addRef();
+}
+
+jsg::Ref<AbortSignal> Request::getSignal(jsg::Lock&) {
+  return signal.addRef();
 }
 
 void Request::shallowCopyHeadersTo(kj::HttpHeaders& out) {

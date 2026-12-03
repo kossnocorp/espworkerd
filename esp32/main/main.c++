@@ -46,8 +46,9 @@ export default {
     }
     if (url.pathname === "/delay") {
       const ms = Math.min(2000, Math.max(0, Number(url.searchParams.get("ms") || "25")));
-      await new Promise((resolve) => setTimeout(resolve, ms));
-      const encoded = new TextEncoder().encode(`Delayed ${ms}ms on ESP32!`);
+      const sig = AbortSignal.timeout(ms);
+      await new Promise((resolve) => sig.addEventListener("abort", resolve, { once: true }));
+      const encoded = new TextEncoder().encode(`Delayed ${ms}ms (${sig.reason.name}) on ESP32!`);
       const blob = new Blob([encoded], { type: "text/plain; charset=utf-8" });
       return new Response(new TextDecoder().decode(await blob.bytes()), {
         headers: { "X-Powered-By": "workerd-esp32" },

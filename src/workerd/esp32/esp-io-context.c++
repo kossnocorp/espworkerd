@@ -4,21 +4,46 @@
 
 #include <workerd/esp32/esp-io-context.h>
 
+#include <cmath>
+#include <cstdint>
+
 namespace workerd {
 
 namespace {
 thread_local IoContext* currentIoContext = nullptr;
 }  // namespace
 
+bool IoCrossContextExecutor::isCurrent() const {
+  auto* target = liveness->ctx.load(std::memory_order_acquire);
+  return IoContext::tryCurrent()
+      .map([target](IoContext& c) { return target == &c; })
+      .orDefault(false);
+}
+
+bool IoCrossContextExecutor::tryExecute(kj::Function<void(jsg::Lock&)>&& action) const {
+  auto* target = liveness->ctx.load(std::memory_order_acquire);
+  if (target == nullptr) {
+    return false;
+  }
+  target->addTask(kj::evalLater([liveness = liveness.addRef(), action = kj::mv(action)]() mutable {
+    if (auto* live = liveness->ctx.load(std::memory_order_acquire)) {
+      live->runInJsLock(kj::mv(action));
+    }
+  }));
+  return true;
+}
+
 IoContext::IoContext(
     CompatibilityFlags::Reader featureFlags, kj::Timer& timer, kj::Maybe<LockRunner> lockRunner)
     : featureFlags(featureFlags),
       timer(timer),
       lockRunner(kj::mv(lockRunner)),
+      liveness(kj::arc<IoCrossContextExecutor::Liveness>(this)),
       ioTasks(*this),
       waitUntilTasks(*this) {}
 
 IoContext::~IoContext() noexcept(false) {
+  liveness->ctx.store(nullptr, std::memory_order_release);
   for (auto& entry: activeTimers) {
     entry.value->cancelled = true;
     entry.value->callback = kj::none;
@@ -58,6 +83,20 @@ TimeoutId IoContext::setTimeoutImpl(TimeoutId::Generator& generator,
   activeTimers.insert(rawId, kj::addRef(*entry));
   scheduleTimerTick(kj::mv(entry));
   return id;
+}
+
+TimeoutId::NumberType IoContext::setTimeoutInternal(
+    jsg::Function<void()> function, double msDelay, kj::StringPtr) {
+  int64_t clamped = 0;
+  if (std::isfinite(msDelay) && msDelay > 0.0) {
+    if (msDelay > static_cast<double>(INT32_MAX)) {
+      clamped = INT32_MAX;
+    } else {
+      clamped = static_cast<int64_t>(msDelay);
+    }
+  }
+  return setTimeoutImpl(internalTimeoutIdGenerator, /*repeat=*/false, clamped, kj::mv(function))
+      .toNumber();
 }
 
 void IoContext::clearTimeoutImpl(TimeoutId key) {

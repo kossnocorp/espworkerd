@@ -4,13 +4,19 @@
 
 #include "basics.h"
 
+#if WORKERD_ENABLE_PER_ISOLATE_BOOTSTRAP
 #include "abort-bootstrap.h"
+#endif
+#if !WORKERD_ESP32
 #include "global-scope.h"
+#endif
 
 #include <workerd/io/features.h>
 #include <workerd/io/io-context.h>
 
+#if WORKERD_ENABLE_RPC
 #include <capnp/message.h>
+#endif
 #include <kj/async.h>
 #include <kj/vector.h>
 
@@ -108,6 +114,7 @@ bool EventTarget::hasEventListeners() const {
   return false;
 }
 
+#if WORKERD_ENABLE_SNAPSHOTS
 void EventTarget::forEachSnapshotListener(
     jsg::Lock& js, kj::FunctionParam<void(const SnapshotListener& listener)> cb) {
   for (auto& entry: typeMap) {
@@ -163,6 +170,7 @@ void EventTarget::restoreSnapshotListener(jsg::Lock& js,
     notifyListenerCountChanged(js, type, handlerSet.handlers.size());
   }
 }
+#endif
 
 void EventTarget::addEventListener(jsg::Lock& js,
     kj::String type,
@@ -390,7 +398,11 @@ void EventTarget::activateEventHandlerAttribute(
     return;
   }
 
+#if WORKERD_JS_QUICKJS
+  auto identity = jsg::HashableV8Ref<v8::Object>(js, js.obj());
+#else
   auto identity = jsg::HashableV8Ref<v8::Object>(js.v8Isolate, v8::Object::New(js.v8Isolate));
+#endif
   attribute.listenerIdentity = identity.addRef(js);
 
   // The trampoline is deliberately not the handler itself: it invokes whatever value the
@@ -424,11 +436,13 @@ namespace {
 // to the console). Outside of a request (e.g. unit-test contexts without a
 // ServiceWorkerGlobalScope), fall back to plain console/inspector reporting.
 void reportListenerError(jsg::Lock& js, const jsg::JsValue& exception) {
+#if !WORKERD_ESP32
   if (IoContext::hasCurrent()) {
     IoContext::current().getCurrentLock().getGlobalScope().reportError(js, exception);
-  } else {
-    js.reportError(exception);
+    return;
   }
+#endif
+  js.reportError(exception);
 }
 
 }  // namespace
@@ -535,6 +549,23 @@ EventTarget::DispatchResult EventTarget::dispatchEventImpl(
         auto ret = callback.callback(js, event.addRef());
         KJ_IF_SOME(r, ret) {
           auto handle = r.getHandle(js);
+#if WORKERD_JS_QUICKJS
+          if (handle.isTrue()) {
+            event->preventDefault();
+          }
+          if (flags.warnOnHandlerReturn && !handle.isBoolean()) {
+            flags.warnOnHandlerReturn = false;
+            if (handle.isPromise()) {
+              js.logWarning(kj::str(
+                  "An event handler returned a promise that will be ignored. Event handlers "
+                  "should not have a return value and should not be async functions."));
+            } else {
+              js.logWarning(kj::str("An event handler returned a value of type \"",
+                  handle.typeOf(js),
+                  "\" that will be ignored. Event handlers should not have a return value."));
+            }
+          }
+#else
           // Returning true is the same as calling preventDefault() on the event.
           if (handle->IsTrue()) {
             event->preventDefault();
@@ -553,6 +584,7 @@ EventTarget::DispatchResult EventTarget::dispatchEventImpl(
                   "\" that will be ignored. Event handlers should not have a return value."));
             }
           }
+#endif
         }
       };
 
@@ -611,6 +643,7 @@ bool EventTarget::dispatchEvent(jsg::Lock& js, jsg::Ref<Event> event) {
       .result;
 }
 
+#if WORKERD_ENABLE_RPC
 // A wrapper for the AbortTrigger jsrpc client.
 class AbortTriggerRpcClient final {
  public:
@@ -626,9 +659,11 @@ class AbortTriggerRpcClient final {
  private:
   rpc::AbortTrigger::Client client;
 };
+#endif
 
 namespace {
 
+#if WORKERD_ENABLE_RPC
 // Data released by a jsg::Serializer. Its buffer's capacity can exceed data.size().
 struct SerializedBytes {
   kj::Array<kj::byte> data;
@@ -638,6 +673,7 @@ struct SerializedBytes {
 size_t getOwnedBytes(const SerializedBytes& bytes) {
   return bytes.capacity;
 }
+#endif
 
 // An exception derived from a JavaScript value carries the value twice, stringified in its
 // description and serialized in a detail.
@@ -665,6 +701,7 @@ class SharedAbortPayload final: public kj::AtomicRefcounted {
   jsg::ExternalMemoryAdjustment externalMemory;
 };
 
+#if WORKERD_ENABLE_RPC
 using SerializedAbortReason = SharedAbortPayload<SerializedBytes>;
 
 kj::Promise<void> abortRpcClientTask(
@@ -685,6 +722,7 @@ void sendAbortToRpc(IoOwn<AbortTriggerRpcClient> client, kj::Arc<SerializedAbort
   ioContext.addTask(
       abortRpcClientTask(ioContext, clientRef, kj::mv(reason)).attach(kj::mv(client)));
 }
+#endif
 
 }  // namespace
 
@@ -695,6 +733,7 @@ AbortSignal::AbortSignal(kj::Maybe<kj::Exception> exception,
       maybeAbortException(kj::mv(exception)),
       reason(kj::mv(maybeReason)) {}
 
+#if WORKERD_ENABLE_SNAPSHOTS
 kj::Maybe<kj::Own<jsg::Wrappable>> AbortSignal::snapshotClone() const {
   if (aborting || maybeAbortException != kj::none || reason != kj::none || hasEventListeners() ||
       !nativeRegistrations.empty() || !abortAlgorithms.empty() || dependent ||
@@ -705,6 +744,7 @@ kj::Maybe<kj::Own<jsg::Wrappable>> AbortSignal::snapshotClone() const {
   }
   return ownAsWrappable(kj::refcounted<AbortSignal>(kj::none, kj::none, flag));
 }
+#endif
 
 kj::Maybe<jsg::JsValue> AbortSignal::getOnAbort(jsg::Lock& js) {
   return getEventHandlerAttribute(js, kAbortEvent);
@@ -785,6 +825,13 @@ void AbortSignal::throwIfAborted(jsg::Lock& js) {
 jsg::Ref<AbortSignal> AbortSignal::timeout(jsg::Lock& js, double delay) {
   auto signal = js.alloc<AbortSignal>();
 
+#if WORKERD_ESP32
+  IoContext::current().setTimeoutInternal([signal = signal.addRef()](jsg::Lock& js) mutable {
+    signal->triggerAbort(js,
+        JSG_KJ_EXCEPTION(
+            DISCONNECTED, DOMTimeoutError, "The operation was aborted due to timeout"));
+  }, delay, "AbortSignal.timeout"_kj);
+#else
   auto context = js.v8Context();
 
   auto& global = jsg::extractInternalPointer<ServiceWorkerGlobalScope, true>(
@@ -799,6 +846,7 @@ jsg::Ref<AbortSignal> AbortSignal::timeout(jsg::Lock& js, double delay) {
         JSG_KJ_EXCEPTION(
             DISCONNECTED, DOMTimeoutError, "The operation was aborted due to timeout"));
   }, delay, "AbortSignal.timeout"_kj);
+#endif
 
   return kj::mv(signal);
 }
@@ -998,6 +1046,7 @@ void AbortSignal::removeAbortAlgorithm(uint64_t token) {
   }
 }
 
+#if WORKERD_ENABLE_PER_ISOLATE_BOOTSTRAP
 jsg::JsValue addAbortAlgorithmForBootstrap(
     jsg::Lock& js, jsg::JsValue signal, jsg::JsValue algorithm) {
   // Both types are registered in EW_BASICS_ISOLATE_TYPES, so the handlers are always
@@ -1020,6 +1069,7 @@ jsg::JsValue addAbortAlgorithmForBootstrap(
       }));
   return jsg::JsValue(handleHandler.wrap(js, js.alloc<AbortAlgorithmHandle>(kj::mv(registration))));
 }
+#endif
 
 kj::Own<void> AbortSignal::registerPendingCancellation(jsg::Lock& js, ReleasingCanceler& canceler) {
   // Capturing by reference is safe: the returned handle guarantees the action never runs
@@ -1204,6 +1254,7 @@ void AbortSignal::runAbortSteps(jsg::Lock& js) {
     }
   }
 
+#if WORKERD_ENABLE_RPC
   // 3. Dispatch to RPC clients, with the same per-registration routing and re-take.
   if (!rpcRegistrations.empty()) {
     auto regs = kj::mv(rpcRegistrations);
@@ -1232,6 +1283,7 @@ void AbortSignal::runAbortSteps(jsg::Lock& js) {
       }
     }
   }
+#endif
 
   // 4. Dispatch to local listeners
 
@@ -1249,6 +1301,7 @@ void AbortSignal::runAbortSteps(jsg::Lock& js) {
       effectiveExceptionPolicy(js, DispatchExceptionPolicy::REPORT));
 }
 
+#if WORKERD_ENABLE_RPC
 void AbortSignal::serialize(jsg::Lock& js, jsg::Serializer& serializer) {
   JSG_REQUIRE(FeatureFlags::get(js).getAbortSignalRpc(), DOMDataCloneError,
       "AbortSignal serialization is not enabled.");
@@ -1340,10 +1393,6 @@ jsg::Ref<AbortSignal> AbortSignal::deserialize(
   signal->pendingReason = kj::mv(resolvedSignal.reason);
 
   return signal;
-}
-
-int AbortSignal::getNativeRegistrationCountForTest() {
-  return static_cast<int>(nativeRegistrations.size() + rpcRegistrations.size());
 }
 
 void AbortSignal::dropRpcTriggersForTest() {
@@ -1445,6 +1494,15 @@ void AbortSignal::subscribeToRpcAbort(jsg::Lock& js) {
     rpcAbortPromise = kj::none;
   }
 }
+#endif
+
+int AbortSignal::getNativeRegistrationCountForTest() {
+#if WORKERD_ENABLE_RPC
+  return static_cast<int>(nativeRegistrations.size() + rpcRegistrations.size());
+#else
+  return static_cast<int>(nativeRegistrations.size());
+#endif
+}
 
 bool AbortSignal::isIgnoredForSubrequests(jsg::Lock& js) const {
   // True if this is a signal on the request of an incoming fetch. When the compat flag
@@ -1494,6 +1552,12 @@ kj::Promise<void> Scheduler::wait(
   //   the abort signal to support wrapping jsg promises.
   auto paf = kj::newPromiseAndFulfiller<void>();
 
+#if WORKERD_ESP32
+  auto timeoutId = IoContext::current().setTimeoutInternal(
+      [fulfiller = IoContext::current().addObject(kj::mv(paf.fulfiller))](jsg::Lock& lock) mutable {
+    fulfiller->fulfill();
+  }, delay, "scheduler.wait"_kj);
+#else
   auto context = js.v8Context();
 
   auto& global = jsg::extractInternalPointer<ServiceWorkerGlobalScope, true>(
@@ -1502,6 +1566,7 @@ kj::Promise<void> Scheduler::wait(
       [fulfiller = IoContext::current().addObject(kj::mv(paf.fulfiller))](jsg::Lock& lock) mutable {
     fulfiller->fulfill();
   }, delay, "scheduler.wait"_kj);
+#endif
 
   auto promise = kj::mv(paf.promise);
 

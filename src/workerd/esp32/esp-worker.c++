@@ -4,6 +4,7 @@
 
 #include <workerd/esp32/esp-worker.h>
 
+#include <workerd/api/basics.h>
 #include <workerd/api/blob.h>
 #include <workerd/api/encoding.h>
 #include <workerd/api/headers.h>
@@ -319,19 +320,32 @@ Worker::Isolate::Isolate(size_t memoryLimitBytes, size_t maxStackBytes) {
   flagsBuilder.setJsgPropertyOnPrototypeTemplate(true);
   flagsBuilder.setCaptureThrowsAsRejections(true);
   flagsBuilder.setUrlSearchParamsDeleteHasValueArg(true);
+  flagsBuilder.setSetEventTargetThis(true);
+  flagsBuilder.setSpecCompliantDispatchExceptions(true);
   featureFlags = flagsBuilder.asReader();
 
   api = kj::heap<Api>(featureFlags);
   jsgIsolate = kj::heap<jsg::IsolateBase>(memoryLimitBytes, maxStackBytes);
   jsgIsolate->setEmbedderOwner(this);
+  jsgIsolate->setKjVoidPromiseBridge([](jsg::Lock& js, kj::Promise<void> p) -> jsg::Promise<void> {
+    return IoContext::current().awaitIo(js, kj::mv(p));
+  });
 
   // Register core Web APIs on the isolate's global context.
   Lock lock(*this);
   auto& js = lock.getJsgLock();
   configureJsgIsolate(js, featureFlags);
   js.installConsole();
+  js.installDomException();
   installTimerGlobals(js, timeoutIdGenerator);
 
+  jsg::registerResourceType<api::Event>(js, "Event", featureFlags);
+  jsg::registerResourceType<api::EventTarget>(js, "EventTarget");
+  jsg::registerResourceType<api::AbortSignal>(js, "AbortSignal", featureFlags);
+  jsg::registerResourceType<api::AbortController>(js, "AbortController", featureFlags);
+  jsg::registerResourceTypeWithVisibility<api::Scheduler>(js, "Scheduler", /*exposeGlobal=*/false);
+  js.getGlobal().set(js, "scheduler"_kj,
+      jsg::JsValue(js.getContext(), jsg::toQuickJs(js, js.alloc<api::Scheduler>()), true));
   jsg::registerResourceType<api::Headers>(js, "Headers", featureFlags);
   jsg::registerResourceType<api::TextEncoder>(js, "TextEncoder", featureFlags);
   jsg::registerResourceType<api::TextDecoder>(js, "TextDecoder", featureFlags);

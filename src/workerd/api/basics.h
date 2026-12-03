@@ -8,9 +8,16 @@
 // TODO(cleanup): Rename to events.h?
 
 #include <workerd/io/compatibility-date.capnp.h>
+#include <workerd/util/features-config.h>
+#if WORKERD_ENABLE_RPC
 #include <workerd/io/external-pusher.h>
-#include <workerd/io/io-own.h>
 #include <workerd/io/worker-interface.capnp.h>
+#endif
+#if WORKERD_ESP32
+#include <workerd/io/io-context.h>
+#else
+#include <workerd/io/io-own.h>
+#endif
 #include <workerd/jsg/jsg.h>
 #include <workerd/util/canceler.h>
 #include <workerd/util/strong-bool.h>
@@ -409,6 +416,7 @@ class EventTarget: public jsg::Object {
 
   static jsg::Ref<EventTarget> constructor(jsg::Lock& js);
 
+#if WORKERD_ENABLE_SNAPSHOTS
   // A listener as recorded for a startup snapshot: its identity, and the callback and receiver
   // its registration derived from it.
   struct SnapshotListener {
@@ -440,6 +448,7 @@ class EventTarget: public jsg::Object {
       v8::Local<v8::Object> identity,
       HandlerFunction callback,
       SnapshotListenerOptions options);
+#endif
 
   void visitForMemoryInfo(jsg::MemoryTracker& tracker) const;
 
@@ -609,7 +618,9 @@ class AbortSignal final: public EventTarget {
       jsg::Optional<jsg::JsRef<jsg::JsValue>> maybeReason = kj::none,
       Flag flag = Flag::NONE);
 
+#if WORKERD_ENABLE_RPC
   using PendingReason = ExternalPusherImpl::PendingAbortReasonBox;
+#endif
 
   // The AbortSignal explicitly does not expose a constructor(). It is
   // illegal for user code to create an AbortSignal directly.
@@ -669,7 +680,9 @@ class AbortSignal final: public EventTarget {
 
     if (flags.getWorkerdExperimental()) {
       JSG_METHOD(getNativeRegistrationCountForTest);
+#if WORKERD_ENABLE_RPC
       JSG_METHOD(dropRpcTriggersForTest);
+#endif
       JSG_TS_OVERRIDE({
         getNativeRegistrationCountForTest: never;
         dropRpcTriggersForTest: never;
@@ -770,28 +783,32 @@ class AbortSignal final: public EventTarget {
         "nativeRegistrations", nativeRegistrations.size() * sizeof(kj::Arc<RegistrationCell>));
   }
 
-  void serialize(jsg::Lock& js, jsg::Serializer& serializer);
-
   // Test-only introspection: the number of native registration cells (live or empty awaiting
   // a sweep) plus RPC registrations currently held by this signal. Lets tests assert that
   // completed registrations are reclaimed rather than accumulating on long-lived signals.
   int getNativeRegistrationCountForTest();
+
+#if WORKERD_ENABLE_SNAPSHOTS
+  // A signal that has not aborted and that nothing is attached to transfers as a fresh signal
+  // with the same flag. One that has aborted holds its reason, a JavaScript value no clone
+  // carries; one with listeners, abort algorithms, native or RPC registrations or
+  // AbortSignal.any() links would lose them. Both stay unclonable.
+  kj::Maybe<kj::Own<jsg::Wrappable>> snapshotClone() const override;
+#endif
+
+#if WORKERD_ENABLE_RPC
+  void serialize(jsg::Lock& js, jsg::Serializer& serializer);
 
   // Test-only: drops this signal's RPC registrations, releasing the capabilities that let it
   // abort its clones. Lets tests observe a clone whose trigger is lost without waiting for the
   // owning IoContext to be torn down.
   void dropRpcTriggersForTest();
 
-  // A signal that has not aborted and that nothing is attached to transfers as a fresh signal
-  // with the same flag. One that has aborted holds its reason, a JavaScript value no clone
-  // carries; one with listeners, abort algorithms, native or RPC registrations or
-  // AbortSignal.any() links would lose them. Both stay unclonable.
-  kj::Maybe<kj::Own<jsg::Wrappable>> snapshotClone() const override;
-
   static jsg::Ref<AbortSignal> deserialize(
       jsg::Lock& js, rpc::SerializationTag tag, jsg::Deserializer& deserializer);
 
   JSG_SERIALIZABLE(rpc::SerializationTag::ABORT_SIGNAL);
+#endif
 
   // True if this is a signal on the request of an incoming fetch. When the compat flag
   // `requestSignalPassthrough` is set, this flag has no effect. But to ensure backwards
@@ -901,6 +918,7 @@ class AbortSignal final: public EventTarget {
 
   friend class AbortController;
 
+#if WORKERD_ENABLE_RPC
   // -------------------------------------------------------------
   // RPC client functionality. Used if this signal was serialized.
 
@@ -955,6 +973,15 @@ class AbortSignal final: public EventTarget {
   // Wait for abort over RPC.
   // We invoke this once at least one event handler is attached to the AbortSignal
   void subscribeToRpcAbort(jsg::Lock& js);
+#else
+  bool hasPendingReason() {
+    return false;
+  }
+  kj::Maybe<jsg::JsValue> deserializePendingReason(jsg::Lock&) {
+    return kj::none;
+  }
+  void subscribeToRpcAbort(jsg::Lock&) {}
+#endif
 };
 
 // Holds one AbortSignal::addAbortAlgorithm() registration for the per-isolate
@@ -1000,6 +1027,7 @@ class AbortController final: public jsg::Object {
 
   void abort(jsg::Lock& js, jsg::Optional<jsg::JsValue> reason);
 
+#if WORKERD_ENABLE_SNAPSHOTS
   // The clone gets a fresh signal with the original's flag, then takes the restored signal behind
   // the original's wrapper, if the snapshot carried one (snapshotRelink()), so that
   // `controller.signal` is still the object the top level saw.
@@ -1016,6 +1044,7 @@ class AbortController final: public jsg::Object {
       signal = kj::mv(restoredSignal);
     }
   }
+#endif
 
   JSG_RESOURCE_TYPE(AbortController, CompatibilityFlags::Reader flags) {
     if (flags.getJsgPropertyOnPrototypeTemplate()) {

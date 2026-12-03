@@ -7,6 +7,7 @@
 // Slim Fetch API (Body, Request, Response) for WORKERD_ESP32 builds.
 // Uses real upstream workerd::api::Headers and kj::HttpService::Response.
 
+#include <workerd/api/basics.h>
 #include <workerd/api/blob.h>
 #include <workerd/api/headers.h>
 #include <workerd/io/compatibility-date.capnp.h>
@@ -69,8 +70,9 @@ struct RequestInitializerDict {
   jsg::Optional<kj::String> method;
   jsg::Optional<Headers::Initializer> headers;
   jsg::Optional<kj::Maybe<Body::Initializer>> body;
+  jsg::Optional<kj::Maybe<jsg::Ref<AbortSignal>>> signal;
 
-  JSG_STRUCT(method, headers, body);
+  JSG_STRUCT(method, headers, body, signal);
 };
 
 class Request final: public Body {
@@ -79,7 +81,8 @@ class Request final: public Body {
       kj::HttpMethod method,
       kj::StringPtr url,
       jsg::Ref<Headers> headers,
-      kj::Maybe<Body::ExtractedBody> body);
+      kj::Maybe<Body::ExtractedBody> body,
+      kj::Maybe<jsg::Ref<AbortSignal>> signal = kj::none);
 
   using InitializerDict = RequestInitializerDict;
   using Info = kj::OneOf<jsg::Ref<Request>, kj::String>;
@@ -96,6 +99,7 @@ class Request final: public Body {
   kj::ArrayPtr<const char> getMethod();
   kj::StringPtr getUrl();
   jsg::Ref<Headers> getHeaders(jsg::Lock& js);
+  jsg::Ref<AbortSignal> getSignal(jsg::Lock& js);
 
   void shallowCopyHeadersTo(kj::HttpHeaders& out);
 
@@ -105,16 +109,18 @@ class Request final: public Body {
     JSG_READONLY_PROTOTYPE_PROPERTY(method, getMethod);
     JSG_READONLY_PROTOTYPE_PROPERTY(url, getUrl);
     JSG_READONLY_PROTOTYPE_PROPERTY(headers, getHeaders);
+    JSG_READONLY_PROTOTYPE_PROPERTY(signal, getSignal);
   }
 
   void visitForGc(jsg::GcVisitor& visitor) {
-    visitor.visit(headers);
+    visitor.visit(headers, signal);
   }
 
  private:
   kj::HttpMethod method;
   kj::String url;
   jsg::Ref<Headers> headers;
+  jsg::Ref<AbortSignal> signal;
 };
 
 class Response final: public Body {

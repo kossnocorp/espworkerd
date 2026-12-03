@@ -11,7 +11,9 @@ idf_component_register(
         "${WORKERD_SRC}/workerd/jsg/url.c++"
         "${WORKERD_SRC}/workerd/jsg/quickjs/jsg-quickjs.c++"
         # Real workerd util, api, io
+        "${WORKERD_SRC}/workerd/util/canceler.c++"
         "${WORKERD_SRC}/workerd/util/strings.c++"
+        "${WORKERD_SRC}/workerd/api/basics.c++"
         "${WORKERD_SRC}/workerd/api/blob.c++"
         "${WORKERD_SRC}/workerd/api/encoding.c++"
         "${WORKERD_SRC}/workerd/api/headers.c++"

@@ -46,9 +46,11 @@
 using kj::byte;
 using kj::uint;
 
-// Forward declarations for compatibility with upstream v8::Value receiver helpers.
+// Forward declarations for compatibility with upstream v8::* handle/receiver types.
 namespace v8 {
 class Value;
+class Object;
+class Function;
 }
 
 namespace workerd::jsg {
@@ -70,6 +72,7 @@ class Deserializer;
 class JsValue;
 class JsObject;
 class JsString;
+class JsFunction;
 class JsArrayBuffer;
 class JsUint8Array;
 class JsBufferSource;
@@ -77,6 +80,23 @@ class Value;
 
 template <typename T>
 class JsRef;
+
+template <typename T>
+class WeakRef;
+
+template <typename T>
+class TracedOwn;
+
+template <typename T>
+class HashableV8Ref;
+
+template <typename T>
+struct Identified;
+
+class SelfRef;
+
+template <typename T>
+class PropertyReflection;
 
 // No-op external memory adjustment tracker for QuickJS (no V8 external memory accounting).
 class ExternalMemoryAdjustment {
@@ -118,6 +138,9 @@ class JsExceptionThrown: public std::exception {
     return "JavaScript exception thrown";
   }
 };
+
+// Converts a kj::Exception into a QuickJS Error/DOMException value without throwing.
+JSValue kjExceptionToQuickJsValue(JSContext* ctx, kj::Exception&& e);
 
 // Converts a kj::Exception into a QuickJS exception on ctx and returns JS_EXCEPTION.
 JSValue kjExceptionToQuickJs(JSContext* ctx, kj::Exception&& e);
@@ -233,6 +256,14 @@ class GcVisitor {
   template <typename T>
   void visit(const JsRef<T>& ref);
 
+  template <typename T>
+  void visit(const HashableV8Ref<T>& ref);
+
+  template <typename T>
+  void visit(const TracedOwn<T>& own);
+
+  void visit(const SelfRef& ref);
+
   template <typename... Ts>
   void visit(const kj::OneOf<Ts...>& oneOf) {
     visitOneOf<0>(oneOf);
@@ -249,6 +280,8 @@ class GcVisitor {
     visit(first);
     visit(second, rest...);
   }
+
+  void visit() {}
 
   template <typename T>
   void visitAll(const T& container) {
@@ -293,6 +326,7 @@ class Wrappable: public kj::Refcounted {
   }
   virtual void jsgGetMemoryInfo(MemoryTracker& tracker) const {}
   virtual void jsgVisitForGc(GcVisitor& visitor) {}
+  virtual void jsgInitReflection() {}
   virtual kj::Maybe<kj::Own<Wrappable>> snapshotClone() const {
     return kj::none;
   }
@@ -320,11 +354,102 @@ class Wrappable: public kj::Refcounted {
     return kj::Own<Wrappable>(kj::mv(own));
   }
 
+  template <typename T>
+  WeakRef<T> getWeakRefToThis(Lock& js);
+
+  struct WeakAnchor final: public kj::Refcounted {
+    Wrappable* ptr;
+    explicit WeakAnchor(Wrappable* p): ptr(p) {}
+    bool isAlive() const { return ptr != nullptr; }
+  };
+
+  kj::Own<WeakAnchor> getOrCreateWeakAnchor();
+
  protected:
   JSValue wrapper = JS_UNDEFINED;
   JSRuntime* wrapperRt = nullptr;
   kj::Maybe<kj::Own<Wrappable>> jsWrapperRef;
+  kj::Maybe<kj::Own<WeakAnchor>> weakAnchor;
 };
+
+template <typename T>
+class WeakRef {
+ public:
+  WeakRef(decltype(nullptr) = nullptr) {}
+  explicit WeakRef(kj::Own<Wrappable::WeakAnchor> anchor): anchor(kj::mv(anchor)) {}
+
+  template <typename U, typename = std::enable_if_t<std::is_convertible_v<U*, T*>>>
+  WeakRef(WeakRef<U>&& other) noexcept: anchor(kj::mv(other.anchor)) {}
+
+  WeakRef(WeakRef&&) noexcept = default;
+  WeakRef& operator=(WeakRef&&) noexcept = default;
+  KJ_DISALLOW_COPY(WeakRef);
+
+  bool isAlive() const {
+    KJ_IF_SOME(a, anchor) {
+      return a->isAlive();
+    }
+    return false;
+  }
+
+  kj::Maybe<T&> tryGet() const {
+    KJ_IF_SOME(a, anchor) {
+      if (a->ptr != nullptr) {
+        return *static_cast<T*>(a->ptr);
+      }
+    }
+    return kj::none;
+  }
+
+  kj::Maybe<Ref<T>> tryAddRef(Lock&) const;
+
+  T* operator->() const {
+    auto& ref = KJ_ASSERT_NONNULL(tryGet(), "Attempt to access expired jsg::WeakRef");
+    return &ref;
+  }
+
+ private:
+  kj::Maybe<kj::Own<Wrappable::WeakAnchor>> anchor;
+  template <typename U>
+  friend class WeakRef;
+};
+
+template <typename T>
+WeakRef<T> Wrappable::getWeakRefToThis(Lock&) {
+  return WeakRef<T>(getOrCreateWeakAnchor());
+}
+
+template <typename T>
+class TracedOwn {
+ public:
+  TracedOwn(decltype(nullptr) = nullptr) {}
+  TracedOwn(kj::Own<T> inner): inner(kj::mv(inner)) {}
+  TracedOwn(TracedOwn&&) noexcept = default;
+  TracedOwn& operator=(TracedOwn&&) noexcept = default;
+  KJ_DISALLOW_COPY(TracedOwn);
+
+  T& operator*() { return *inner; }
+  const T& operator*() const { return *inner; }
+  T* operator->() { return inner.get(); }
+  const T* operator->() const { return inner.get(); }
+  T* get() { return inner.get(); }
+  const T* get() const { return inner.get(); }
+  bool operator==(decltype(nullptr)) const { return inner == nullptr; }
+
+  void visitForGc(GcVisitor& visitor) const {
+    if (inner != nullptr) {
+      const_cast<T*>(inner.get())->visitForGc(visitor);
+    }
+  }
+
+ private:
+  kj::Own<T> inner;
+};
+
+template <typename T>
+inline void GcVisitor::visit(const TracedOwn<T>& own) {
+  own.visitForGc(*this);
+}
 
 class Object: public Wrappable {
  public:
@@ -377,6 +502,14 @@ class Ref {
   template <typename U>
   friend class Ref;
 };
+
+template <typename T>
+inline kj::Maybe<Ref<T>> WeakRef<T>::tryAddRef(Lock&) const {
+  KJ_IF_SOME(ref, tryGet()) {
+    return Ref<T>(kj::addRef(ref));
+  }
+  return kj::none;
+}
 
 template <typename T, typename... Args>
 Ref<T> alloc(Args&&... args) {
@@ -493,6 +626,9 @@ class JsValue {
   bool isBoolean() const {
     return ctx != nullptr && JS_IsBool(val);
   }
+  bool isTrue() const {
+    return ctx != nullptr && JS_IsBool(val) && JS_ToBool(ctx, val) > 0;
+  }
   bool isNumber() const {
     return ctx != nullptr && JS_IsNumber(val);
   }
@@ -513,10 +649,25 @@ class JsValue {
   }
 
   kj::String toString(Lock& js) const;
+  kj::String typeOf(Lock& js) const;
+  JsRef<JsValue> addRef(Lock& js) const;
+
+  template <typename T>
+  kj::Maybe<T> tryCast() const;
 
  protected:
   JSContext* ctx = nullptr;
   JSValue val = JS_UNDEFINED;
+};
+
+class JsFunction: public JsValue {
+ public:
+  using JsValue::JsValue;
+
+  template <typename... Args>
+  JsValue call(Lock& js, const JsValue& receiver, Args&&... args) const;
+
+  JsRef<JsFunction> addRef(Lock& js) const;
 };
 
 class JsString: public JsValue {
@@ -698,6 +849,91 @@ inline void GcVisitor::visit(const JsRef<T>& ref) {
   ref.visitForGc(*this);
 }
 
+// Identity-hashed QuickJS object reference (matching upstream HashableV8Ref<v8::Object>).
+template <typename T>
+class HashableV8Ref {
+ public:
+  HashableV8Ref() = default;
+  explicit HashableV8Ref(Value v): inner(kj::mv(v)) {}
+  HashableV8Ref(Lock& js, const JsValue& v);
+  HashableV8Ref(Lock& js, JSValueConst v);
+  HashableV8Ref(JSRuntime*, const JsValue& v);
+  HashableV8Ref(HashableV8Ref&&) noexcept = default;
+  HashableV8Ref& operator=(HashableV8Ref&&) noexcept = default;
+  KJ_DISALLOW_COPY(HashableV8Ref);
+
+  HashableV8Ref addRef(Lock& js) const {
+    return HashableV8Ref(inner.addRef(js));
+  }
+  JsValue getHandle(Lock& js) const {
+    return inner.getHandle(js);
+  }
+  JSValue raw() const {
+    return inner.raw();
+  }
+  bool operator==(const HashableV8Ref& other) const {
+    JSValue a = inner.raw();
+    JSValue b = other.inner.raw();
+    return JS_VALUE_GET_TAG(a) == JS_VALUE_GET_TAG(b) &&
+        JS_VALUE_GET_PTR(a) == JS_VALUE_GET_PTR(b);
+  }
+  uint hashCode() const {
+    return kj::hashCode(reinterpret_cast<uintptr_t>(JS_VALUE_GET_PTR(inner.raw())));
+  }
+  void visitForGc(GcVisitor& visitor) const {
+    visitor.visit(inner);
+  }
+
+ private:
+  Value inner;
+};
+
+template <typename T>
+inline void GcVisitor::visit(const HashableV8Ref<T>& ref) {
+  ref.visitForGc(*this);
+}
+
+template <typename T>
+struct Identified {
+  HashableV8Ref<v8::Object> identity;
+  T unwrapped;
+};
+
+class SelfRef {
+ public:
+  SelfRef() = default;
+  SelfRef(JSContext* ctx, JSValueConst v, bool takeOwnership = false)
+      : inner(ctx, v, takeOwnership) {}
+  SelfRef(SelfRef&&) noexcept = default;
+  SelfRef& operator=(SelfRef&&) noexcept = default;
+  KJ_DISALLOW_COPY(SelfRef);
+
+  Value asValue(Lock& js) const {
+    return inner.addRef(js);
+  }
+  void visitForGc(GcVisitor& visitor) const {
+    visitor.visit(inner);
+  }
+
+ private:
+  Value inner;
+};
+
+inline void GcVisitor::visit(const SelfRef& ref) {
+  ref.visitForGc(*this);
+}
+
+template <typename T>
+class PropertyReflection {
+ public:
+  PropertyReflection() = default;
+  void init(Wrappable* o) { owner = o; }
+  kj::Maybe<T> get(Lock& js, kj::StringPtr name) const;
+
+ private:
+  Wrappable* owner = nullptr;
+};
+
 // -----------------------------------------------------------------------------
 // Optional, LenientOptional, Dict, Sequence, Unimplemented, NonCoercible
 // -----------------------------------------------------------------------------
@@ -708,6 +944,13 @@ class Optional: public kj::Maybe<T> {
   using kj::Maybe<T>::Maybe;
   Optional(kj::Maybe<T>&& other): kj::Maybe<T>(kj::mv(other)) {}
   Optional(const kj::Maybe<T>& other): kj::Maybe<T>(other) {}
+  template <typename U>
+    requires(!std::is_same_v<std::decay_t<U>, Optional> &&
+        !std::is_same_v<std::decay_t<U>, kj::Maybe<T>> &&
+        !std::is_same_v<std::decay_t<U>, kj::None> &&
+        !std::is_same_v<std::decay_t<U>, decltype(nullptr)> &&
+        std::is_convertible_v<U&&, T>)
+  Optional(U&& val): kj::Maybe<T>(T(kj::fwd<U>(val))) {}
 };
 
 template <typename T>
@@ -742,8 +985,42 @@ struct NonCoercible {
 };
 
 // -----------------------------------------------------------------------------
-// Function<Ret(Args...)>
+// Function<Ret(Args...)> & VisitableLambda
 // -----------------------------------------------------------------------------
+
+template <typename Fn>
+class VisitableLambda {
+ public:
+  explicit VisitableLambda(Fn fn): fn(kj::mv(fn)) {}
+  template <typename... Params>
+  decltype(auto) operator()(Params&&... params) {
+    return fn(kj::fwd<Params>(params)...);
+  }
+  void visitForGc(GcVisitor& visitor) {
+    fn(visitor);
+  }
+
+ private:
+  Fn fn;
+};
+
+template <typename... Params>
+constexpr bool isGcVisitor() {
+  return false;
+}
+template <>
+constexpr bool isGcVisitor<GcVisitor&>() {
+  return true;
+}
+
+#define JSG_VISITABLE_LAMBDA(CAPTURES, VISITS, ...)                                                \
+  ::workerd::jsg::VisitableLambda([JSG_EXPAND CAPTURES](auto&&... params) mutable {                \
+    if constexpr (::workerd::jsg::isGcVisitor<decltype(params)...>()) {                            \
+      (params.visit VISITS, ...);                                                                  \
+    } else {                                                                                       \
+      return ([&] __VA_ARGS__)(kj::fwd<decltype(params)>(params)...);                              \
+    }                                                                                              \
+  })
 
 template <typename Sig>
 class Function;
@@ -751,13 +1028,51 @@ class Function;
 template <typename Ret, typename... Args>
 class Function<Ret(Args...)> {
  public:
+  class NativeCallable: public kj::Refcounted {
+   public:
+    virtual ~NativeCallable() noexcept(false) = default;
+    virtual Ret call(Lock& js, Args... args) = 0;
+    virtual void visitForGc(GcVisitor& visitor) = 0;
+  };
+
+  template <typename Fn>
+  class NativeCallableImpl final: public NativeCallable {
+   public:
+    explicit NativeCallableImpl(Fn fn): fn(kj::mv(fn)) {}
+    Ret call(Lock& js, Args... args) override {
+      return fn(js, kj::fwd<Args>(args)...);
+    }
+    void visitForGc(GcVisitor& visitor) override {
+      if constexpr (requires(Fn& f, GcVisitor& v) { f.visitForGc(v); }) {
+        fn.visitForGc(visitor);
+      }
+    }
+
+   private:
+    Fn fn;
+  };
+
   Function() = default;
   explicit Function(Value fnVal): fn(kj::mv(fnVal)) {}
+  explicit Function(kj::Own<NativeCallable> nativeCallable): native(kj::mv(nativeCallable)) {}
+
+  template <typename Fn,
+      typename = std::enable_if_t<
+          !std::is_same_v<std::decay_t<Fn>, Function> &&
+          !std::is_same_v<std::decay_t<Fn>, Value> &&
+          !std::is_same_v<std::decay_t<Fn>, kj::Own<NativeCallable>> &&
+          std::is_invocable_r_v<Ret, Fn&, Lock&, Args...>>>
+  Function(Fn&& functor)
+      : native(kj::refcounted<NativeCallableImpl<std::decay_t<Fn>>>(kj::fwd<Fn>(functor))) {}
+
   Function(Function&&) noexcept = default;
   Function& operator=(Function&&) noexcept = default;
   KJ_DISALLOW_COPY(Function);
 
   Function addRef(Lock& js) const {
+    KJ_IF_SOME(n, native) {
+      return Function(kj::addRef(*const_cast<NativeCallable*>(n.get())));
+    }
     Function copy(fn.addRef(js));
     if (!receiver.isEmpty()) {
       copy.receiver = receiver.addRef(js);
@@ -769,16 +1084,27 @@ class Function<Ret(Args...)> {
     receiver = kj::mv(r);
   }
 
+  kj::Maybe<JsValue> tryGetHandle(Lock& js) const {
+    if (native != kj::none || fn.isEmpty()) return kj::none;
+    return fn.getHandle(js);
+  }
+  kj::Maybe<JsValue> tryGetHandle(JSRuntime*) const;
+
   Ret operator()(Lock& js, Args... args) const;
 
   void visitForGc(GcVisitor& visitor) const {
-    visitor.visit(fn);
-    visitor.visit(receiver);
+    KJ_IF_SOME(n, native) {
+      const_cast<NativeCallable*>(n.get())->visitForGc(visitor);
+    } else {
+      visitor.visit(fn);
+      visitor.visit(receiver);
+    }
   }
 
  private:
   Value fn;
   Value receiver;
+  kj::Maybe<kj::Own<NativeCallable>> native;
 };
 
 template <typename Sig>
@@ -914,6 +1240,10 @@ class IsolateBase {
   void setEmbedderOwner(void* ptr) { embedderOwner = ptr; }
   void* getEmbedderOwner() const { return embedderOwner; }
 
+  using KjVoidPromiseBridge = Promise<void> (*)(Lock&, kj::Promise<void>);
+  void setKjVoidPromiseBridge(KjVoidPromiseBridge fn) { kjVoidPromiseBridge = fn; }
+  KjVoidPromiseBridge getKjVoidPromiseBridge() const { return kjVoidPromiseBridge; }
+
  protected:
   JSRuntime* rt = nullptr;
   JSContext* defaultCtx = nullptr;
@@ -923,6 +1253,7 @@ class IsolateBase {
   bool captureThrowsAsRejections = true;
   const void* featureFlagsPtr = nullptr;
   void* embedderOwner = nullptr;
+  KjVoidPromiseBridge kjVoidPromiseBridge = nullptr;
 };
 
 template <typename GlobalScope>
@@ -958,6 +1289,31 @@ class Lock {
   JSRuntime* const v8Isolate;
 
   static Lock& from(JSContext* ctx);
+  static Lock& current() {
+    return from(nullptr);
+  }
+
+  template <typename Fn>
+  decltype(auto) withinHandleScope(Fn&& fn) {
+    return fn();
+  }
+
+  void logWarning(kj::StringPtr msg);
+  void reportError(const JsValue& exception);
+  kj::Exception exceptionToKj(const JsValue& val);
+  JsRef<JsValue> exceptionToJsValue(kj::Exception&& e);
+  [[noreturn]] void throwException(const JsValue& val);
+  [[noreturn]] void throwException(kj::Exception&& e);
+  ExternalMemoryAdjustment getExternalMemoryAdjustment(size_t) {
+    return {};
+  }
+  JsValue domException(kj::StringPtr message, kj::StringPtr name);
+  void installDomException();
+
+  template <typename T>
+  kj::Maybe<TypeHandler<T>> tryGetTypeHandler() {
+    return TypeHandler<T>{};
+  }
 
   IsolateBase& getIsolate() const {
     return isolate;
@@ -1047,8 +1403,8 @@ class Lock {
   JsValue arrayBuffer(kj::ArrayPtr<const kj::byte> bytes);
   JsValue uint8Array(kj::ArrayPtr<const kj::byte> bytes);
 
-  // Compatibility helper matching upstream js.v8Ref<v8::Value>(jsValue).
-  template <typename T>
+  // Compatibility helpers matching upstream js.v8Ref<v8::Value>(jsValue) and js.v8Ref(jsValue).
+  template <typename T = v8::Value>
   Value v8Ref(const JsValue& v) {
     return Value(ctx, v.raw(), false);
   }
@@ -1092,6 +1448,12 @@ template <typename T>
 inline JsRef<T>::JsRef(Lock& js, const T& handle)
     : inner(js.getContext(), handle.raw(), false) {}
 
+inline JsRef<JsValue> JsValue::addRef(Lock& js) const {
+  return JsRef<JsValue>(Value(js.getContext(), val, false));
+}
+inline JsRef<JsFunction> JsFunction::addRef(Lock& js) const {
+  return JsRef<JsFunction>(Value(js.getContext(), val, false));
+}
 inline JsRef<JsString> JsString::addRef(Lock& js) const {
   return JsRef<JsString>(Value(js.getContext(), val, false));
 }
@@ -1106,6 +1468,55 @@ inline JsRef<JsUint8Array> JsUint8Array::addRef(Lock& js) const {
 }
 inline JsRef<JsBufferSource> JsBufferSource::addRef(Lock& js) const {
   return JsRef<JsBufferSource>(Value(js.getContext(), val, false));
+}
+
+template <typename T>
+inline HashableV8Ref<T>::HashableV8Ref(Lock& js, const JsValue& v)
+    : inner(js.getContext(), v.raw(), false) {}
+
+template <typename T>
+inline HashableV8Ref<T>::HashableV8Ref(Lock& js, JSValueConst v)
+    : inner(js.getContext(), v, false) {}
+
+template <typename T>
+inline HashableV8Ref<T>::HashableV8Ref(JSRuntime*, const JsValue& v)
+    : inner(Lock::current().getContext(), v.raw(), false) {}
+
+template <typename Ret, typename... Args>
+inline kj::Maybe<JsValue> Function<Ret(Args...)>::tryGetHandle(JSRuntime*) const {
+  return tryGetHandle(Lock::current());
+}
+
+template <typename T>
+inline kj::Maybe<T> JsValue::tryCast() const {
+  if constexpr (std::is_same_v<T, JsFunction>) {
+    if (isFunction()) return JsFunction(ctx, val, false);
+    return kj::none;
+  } else if constexpr (std::is_same_v<T, JsObject>) {
+    if (isObject()) return JsObject(ctx, val, false);
+    return kj::none;
+  } else if constexpr (std::is_same_v<T, JsString>) {
+    if (isString()) return JsString(ctx, val, false);
+    return kj::none;
+  } else {
+    return kj::none;
+  }
+}
+
+template <typename... Args>
+inline JsValue JsFunction::call(Lock& js, const JsValue& receiver, Args&&... args) const {
+  JSContext* c = js.getContext();
+  JSValue jsArgs[sizeof...(Args) + 1];
+  size_t idx = 0;
+  ((jsArgs[idx++] = args.dup(c)), ...);
+  JSValue res = JS_Call(c, val, receiver.raw(), static_cast<int>(sizeof...(Args)), jsArgs);
+  for (size_t i = 0; i < sizeof...(Args); ++i) {
+    JS_FreeValue(c, jsArgs[i]);
+  }
+  if (JS_IsException(res)) {
+    throw JsExceptionThrown();
+  }
+  return JsValue(c, res, true);
 }
 
 // -----------------------------------------------------------------------------
@@ -1134,13 +1545,37 @@ kj::Maybe<T> tryFromQuickJs(Lock& js, JSValueConst val) {
 template <typename T>
 class TypeHandler {
  public:
-  JSValue wrap(Lock& js, T value) const {
-    return toQuickJs(js, kj::mv(value));
+  JsValue wrap(Lock& js, T value) const {
+    return JsValue(js.getContext(), toQuickJs(js, kj::mv(value)), true);
   }
   kj::Maybe<T> tryUnwrap(Lock& js, JSValueConst val) const {
     return tryFromQuickJs<T>(js, val);
   }
+  kj::Maybe<T> tryUnwrap(Lock& js, const JsValue& val) const {
+    return tryFromQuickJs<T>(js, val.raw());
+  }
 };
+
+template <typename T>
+inline kj::Maybe<T> PropertyReflection<T>::get(Lock& js, kj::StringPtr name) const {
+  if (owner == nullptr) return kj::none;
+  JSContext* ctx = js.getContext();
+  JSValue wrapper = owner->tryGetQuickJsWrapper(ctx);
+  if (JS_IsUndefined(wrapper)) return kj::none;
+  auto keyZ = kj::str(name);
+  JSValue prop = JS_GetPropertyStr(ctx, wrapper, keyZ.cStr());
+  JS_FreeValue(ctx, wrapper);
+  if (JS_IsException(prop)) {
+    throw JsExceptionThrown();
+  }
+  if (JS_IsUndefined(prop) || JS_IsNull(prop)) {
+    JS_FreeValue(ctx, prop);
+    return kj::none;
+  }
+  auto res = tryFromQuickJs<T>(js, prop);
+  JS_FreeValue(ctx, prop);
+  return res;
+}
 
 // --- Primitives ---
 
@@ -1182,6 +1617,13 @@ struct Converter<Int, std::enable_if_t<std::is_integral_v<Int> && !std::is_same_
     double d = 0;
     if (JS_ToFloat64(js.getContext(), &d, v) < 0) throw JsExceptionThrown();
     return static_cast<Int>(d);
+  }
+};
+
+template <typename E>
+struct Converter<E, std::enable_if_t<std::is_enum_v<E>>> {
+  static JSValue wrap(Lock& js, E v) {
+    return Converter<std::underlying_type_t<E>>::wrap(js, static_cast<std::underlying_type_t<E>>(v));
   }
 };
 
@@ -1290,6 +1732,51 @@ struct Converter<JsString> {
     JSValue s = JS_ToString(js.getContext(), v);
     if (JS_IsException(s)) throw JsExceptionThrown();
     return JsString(js.getContext(), s, true);
+  }
+};
+
+template <>
+struct Converter<JsFunction> {
+  static JSValue wrap(Lock& js, const JsFunction& v) {
+    return v.dup(js.getContext());
+  }
+  static kj::Maybe<JsFunction> tryUnwrap(Lock& js, JSValueConst v) {
+    if (!JS_IsFunction(js.getContext(), v)) return kj::none;
+    return JsFunction(js.getContext(), v, false);
+  }
+  static JsFunction unwrap(Lock& js, JSValueConst v) {
+    if (!JS_IsFunction(js.getContext(), v)) throwJsTypeError(js.getContext(), "Expected function");
+    return JsFunction(js.getContext(), v, false);
+  }
+};
+
+template <typename T>
+struct Converter<HashableV8Ref<T>> {
+  static JSValue wrap(Lock& js, const HashableV8Ref<T>& v) {
+    return JS_DupValue(js.getContext(), v.raw());
+  }
+  static kj::Maybe<HashableV8Ref<T>> tryUnwrap(Lock& js, JSValueConst v) {
+    if (!JS_IsObject(v)) return kj::none;
+    return HashableV8Ref<T>(js, v);
+  }
+  static HashableV8Ref<T> unwrap(Lock& js, JSValueConst v) {
+    if (!JS_IsObject(v)) throwJsTypeError(js.getContext(), "Expected object");
+    return HashableV8Ref<T>(js, v);
+  }
+};
+
+template <typename T>
+struct Converter<Identified<T>> {
+  static kj::Maybe<Identified<T>> tryUnwrap(Lock& js, JSValueConst v) {
+    if (!JS_IsObject(v)) return kj::none;
+    KJ_IF_SOME(unwrapped, tryFromQuickJs<T>(js, v)) {
+      return Identified<T>{HashableV8Ref<v8::Object>(js, v), kj::mv(unwrapped)};
+    }
+    return kj::none;
+  }
+  static Identified<T> unwrap(Lock& js, JSValueConst v) {
+    if (!JS_IsObject(v)) throwJsTypeError(js.getContext(), "Expected object");
+    return Identified<T>{HashableV8Ref<v8::Object>(js, v), fromQuickJs<T>(js, v)};
   }
 };
 
@@ -1737,7 +2224,7 @@ concept HasZeroConfigRegisterMembers = requires(ResourceRegistry<T>& r) {
 
 template <typename T>
 struct Converter<Ref<T>> {
-  static JSValue wrap(Lock& js, Ref<T> ref) {
+  static JSValue wrap(Lock& js, const Ref<T>& ref) {
     if (!ref) return JS_NULL;
     JSContext* ctx = js.getContext();
     JSValue existing = ref->tryGetQuickJsWrapper(ctx);
@@ -1789,6 +2276,9 @@ struct Converter<Function<Ret(Args...)>> {
 
 template <typename Ret, typename... Args>
 Ret Function<Ret(Args...)>::operator()(Lock& js, Args... args) const {
+  KJ_IF_SOME(n, native) {
+    return const_cast<NativeCallable*>(n.get())->call(js, kj::fwd<Args>(args)...);
+  }
   JSContext* ctx = js.getContext();
   JSValue jsArgs[sizeof...(Args) + 1];
   size_t idx = 0;
@@ -1810,6 +2300,15 @@ Ret Function<Ret(Args...)>::operator()(Lock& js, Args... args) const {
     return out;
   }
 }
+
+template <>
+struct Converter<kj::Promise<void>> {
+  static JSValue wrap(Lock& js, kj::Promise<void> p) {
+    auto bridge = js.getIsolate().getKjVoidPromiseBridge();
+    KJ_REQUIRE(bridge != nullptr, "No KJ-to-JS Promise bridge configured on IsolateBase");
+    return JS_DupValue(js.getContext(), bridge(js, kj::mv(p)).raw());
+  }
+};
 
 // --- Promise<T> ---
 
@@ -2048,8 +2547,11 @@ struct Converter<T, std::enable_if_t<IsJsgStruct<T>>> {
     JSContext* ctx = js.getContext();
     JSValue obj = JS_NewObject(ctx);
     s.jsgForEachField([&](const char* name, auto& field) {
-      JSValue fv = toQuickJs(js, kj::mv(field));
-      JS_SetPropertyStr(ctx, obj, name, fv);
+      using FieldT = std::decay_t<decltype(field)>;
+      if constexpr (!std::is_same_v<FieldT, SelfRef>) {
+        JSValue fv = toQuickJs(js, kj::mv(field));
+        JS_SetPropertyStr(ctx, obj, name, fv);
+      }
     });
     return obj;
   }
@@ -2058,15 +2560,39 @@ struct Converter<T, std::enable_if_t<IsJsgStruct<T>>> {
     JSContext* ctx = js.getContext();
     JSValue obj = JS_NewObject(ctx);
     s.jsgForEachField([&](const char* name, const auto& field) {
-      JSValue fv = toQuickJs(js, field);
-      JS_SetPropertyStr(ctx, obj, name, fv);
+      using FieldT = std::decay_t<decltype(field)>;
+      if constexpr (!std::is_same_v<FieldT, SelfRef>) {
+        JSValue fv = toQuickJs(js, field);
+        JS_SetPropertyStr(ctx, obj, name, fv);
+      }
     });
     return obj;
   }
 
   static kj::Maybe<T> tryUnwrap(Lock& js, JSValueConst v) {
+    JSContext* ctx = js.getContext();
     if (!JS_IsObject(v) || JS_IsNull(v)) return kj::none;
-    return unwrap(js, v);
+    T out{};
+    bool ok = true;
+    out.jsgForEachField([&](const char* name, auto& field) {
+      if (!ok) return;
+      using FieldT = std::decay_t<decltype(field)>;
+      if constexpr (std::is_same_v<FieldT, SelfRef>) {
+        field = SelfRef(ctx, v, false);
+      } else {
+        JSValue prop = JS_GetPropertyStr(ctx, v, name);
+        if (JS_IsException(prop)) throw JsExceptionThrown();
+        auto maybeVal = tryFromQuickJs<FieldT>(js, prop);
+        JS_FreeValue(ctx, prop);
+        KJ_IF_SOME(val, maybeVal) {
+          field = kj::mv(val);
+        } else {
+          ok = false;
+        }
+      }
+    });
+    if (!ok) return kj::none;
+    return out;
   }
 
   static T unwrap(Lock& js, JSValueConst v) {
@@ -2077,10 +2603,14 @@ struct Converter<T, std::enable_if_t<IsJsgStruct<T>>> {
     T out{};
     out.jsgForEachField([&](const char* name, auto& field) {
       using FieldT = std::decay_t<decltype(field)>;
-      JSValue prop = JS_GetPropertyStr(ctx, v, name);
-      if (JS_IsException(prop)) throw JsExceptionThrown();
-      field = fromQuickJs<FieldT>(js, prop);
-      JS_FreeValue(ctx, prop);
+      if constexpr (std::is_same_v<FieldT, SelfRef>) {
+        field = SelfRef(ctx, v, false);
+      } else {
+        JSValue prop = JS_GetPropertyStr(ctx, v, name);
+        if (JS_IsException(prop)) throw JsExceptionThrown();
+        field = fromQuickJs<FieldT>(js, prop);
+        JS_FreeValue(ctx, prop);
+      }
     });
     return out;
   }
@@ -2093,9 +2623,18 @@ struct Converter<T, std::enable_if_t<IsJsgStruct<T>>> {
 namespace detail {
 
 template <typename T>
+struct IsTypeHandler: std::false_type {};
+template <typename U>
+struct IsTypeHandler<TypeHandler<U>>: std::true_type {};
+
+template <typename T>
 T unpackArg(Lock& js, int argc, JSValueConst* argv, int idx) {
-  JSValueConst raw = (idx < argc) ? argv[idx] : JS_UNDEFINED;
-  return fromQuickJs<T>(js, raw);
+  if constexpr (IsTypeHandler<T>::value) {
+    return T{};
+  } else {
+    JSValueConst raw = (idx < argc) ? argv[idx] : JS_UNDEFINED;
+    return fromQuickJs<T>(js, raw);
+  }
 }
 
 // Invoke a member function pointer with optional leading `Lock&`
@@ -2400,6 +2939,18 @@ class ResourceRegistry {
     JS_FreeValue(ctx, global);
   }
 
+  template <typename T>
+  void registerStaticConstant(const char* name, T value) {
+    JSContext* ctx = js.getContext();
+    JSAtom atom = JS_NewAtom(ctx, name);
+    constexpr int propFlags = JS_PROP_ENUMERABLE;
+    JS_DefinePropertyValue(ctx, cls.proto, atom, toQuickJs(js, value), propFlags);
+    if (!JS_IsUndefined(cls.ctor)) {
+      JS_DefinePropertyValue(ctx, cls.ctor, atom, toQuickJs(js, value), propFlags);
+    }
+    JS_FreeAtom(ctx, atom);
+  }
+
  private:
   Lock& js;
   RegisteredClass& cls;
@@ -2461,6 +3012,7 @@ void registerResourceType(Lock& js, const char* name, Config&&... config) {
 }
 
 #define JSG_THIS (::workerd::jsg::Ref<jsgThis>(kj::addRef(*this)))
+#define JSG_THIS_WEAK(js) (this->template getWeakRefToThis<jsgThis>(js))
 
 // -----------------------------------------------------------------------------
 // JSG Macros (matching src/workerd/jsg/jsg.h syntax)
@@ -2541,6 +3093,18 @@ void registerResourceType(Lock& js, const char* name, Config&&... config) {
     registry.template registerIterable<decltype(&Self::method), &Self::method>();                  \
   } while (false)
 
+#define JSG_STATIC_CONSTANT(name)                                                                  \
+  do {                                                                                             \
+    registry.registerStaticConstant(#name, Self::name);                                            \
+  } while (false)
+
+#define _JSG_REFLECTION_INIT_FIELD(unused, field) field.init(this);
+#define JSG_REFLECTION(...)                                                                        \
+  void jsgInitReflection() override {                                                              \
+    jsgSuper::jsgInitReflection();                                                                 \
+    JSG_FOR_EACH_SEMICOLON(_JSG_REFLECTION_INIT_FIELD, _, ##__VA_ARGS__)                           \
+  }
+
 // Minimal JSG_ITERATOR macro matching upstream headers.h
 #define JSG_ITERATOR(Name, MethodName, ElemType, StateType, NextFunc)                              \
   class Name final: public ::workerd::jsg::Object {                                                \
@@ -2614,12 +3178,42 @@ void registerResourceType(Lock& js, const char* name, Config&&... config) {
 #define JSG_FOR_EACH_SEMICOLON(op, p, ...)                                                         \
   _JSG_SEMI_DISPATCH(_JSG_SEMI_NARG(__VA_ARGS__), op, p, __VA_ARGS__)
 
-// JSG_TRY / JSG_CATCH
-#define JSG_TRY(js) try
-#define JSG_CATCH(exception)                                                                       \
-  catch (::workerd::jsg::JsExceptionThrown&) {                                                     \
-    ::workerd::jsg::Value exception(::workerd::jsg::Lock::from(nullptr).getContext(),              \
-        JS_GetException(::workerd::jsg::Lock::from(nullptr).getContext()), true);                  \
+// JSG_TRY / JSG_CATCH (matches upstream jsg.h semantics)
+namespace _ {
+class JsgCatchScope {
+ public:
+  explicit JsgCatchScope(Lock& js): js(js) {}
+  void catchException() {
+    JSContext* ctx = js.getContext();
+    try {
+      throw;
+    } catch (JsExceptionThrown&) {
+      caught = Value(ctx, JS_GetException(ctx), true);
+    } catch (kj::Exception& e) {
+      caught = Value(ctx, kjExceptionToQuickJsValue(ctx, kj::mv(e)), true);
+    }
   }
+  Value& getCaughtException() {
+    return caught;
+  }
+
+ private:
+  Lock& js;
+  Value caught;
+};
+}  // namespace _
+
+#define JSG_TRY(js)                                                                                \
+  KJ_SILENCE_SHADOWING_BEGIN                                                                       \
+  if (::workerd::jsg::_::JsgCatchScope _jsgTryCatch(js); true) try KJ_SILENCE_SHADOWING_END
+
+#define JSG_CATCH(exception, ...)                                                                  \
+  catch (...) {                                                                                    \
+    _jsgTryCatch.catchException();                                                                 \
+    goto KJ_UNIQUE_NAME(_jsgTryCatchHandler);                                                      \
+  }                                                                                                \
+  else KJ_UNIQUE_NAME(_jsgTryCatchHandler)                                                         \
+      : if (auto& exception = _jsgTryCatch.getCaughtException(); false) {}                         \
+  else
 
 }  // namespace workerd::jsg

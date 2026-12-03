@@ -11,26 +11,25 @@ set -euo pipefail
 
 HOST="${HOST:-http://192.168.4.1}"
 DURATION="${1:-30s}"
-OHA=(mise x oha@latest -- oha --no-tui)
 
 echo "== Warm-up"
-"${OHA[@]}" -n 20 -c 1 --output-format quiet "$HOST/"
+oha -n 20 -c 1 --output-format quiet "$HOST/"
 
 echo "== 1) Baseline latency: 1 connection, keep-alive"
-"${OHA[@]}" -z "$DURATION" -c 1 "$HOST/"
+oha -z "$DURATION" -c 1 "$HOST/"
 
 echo "== 2) Max throughput: 4 connections, keep-alive"
-"${OHA[@]}" -z "$DURATION" -c 4 "$HOST/"
+oha -z "$DURATION" -c 4 "$HOST/"
 
 echo "== 3) New TCP connection per request"
-"${OHA[@]}" -z "$DURATION" -c 1 --disable-keepalive "$HOST/"
+oha -z "$DURATION" -c 1 --disable-keepalive "$HOST/"
 
 echo "== 4) Fixed 20 req/s, latency-corrected"
-"${OHA[@]}" -z "$DURATION" -c 2 -q 20 --latency-correction "$HOST/"
+oha -z "$DURATION" -c 2 -q 20 --latency-correction "$HOST/"
 
 echo "== 5) JSON route"
-"${OHA[@]}" -z "$DURATION" -c 1 "$HOST/info"
+oha -z "$DURATION" -c 1 "$HOST/info"
 
 echo "== 6) POST with 256-byte body"
-"${OHA[@]}" -z "$DURATION" -c 1 -m POST -T text/plain \
-  -d "$(head -c 256 /dev/zero | tr '\0' x)" "$HOST/"
+oha -z "$DURATION" -c 1 -m POST -T text/plain \
+	-d "$(head -c 256 /dev/zero | tr '\0' x)" "$HOST/"

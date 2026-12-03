@@ -126,6 +126,7 @@ add_library(workerd_core STATIC
     "${WORKERD_SRC}/workerd/esp32/esp-io-context.c++"
     "${WORKERD_SRC}/workerd/esp32/esp-streams.c++"
     "${WORKERD_SRC}/workerd/esp32/esp-http.c++"
+    "${WORKERD_SRC}/workerd/esp32/esp-fetch.c++"
     "${WORKERD_SRC}/workerd/esp32/esp-worker.c++"
 )
 target_include_directories(workerd_core PUBLIC "${WORKERD_SRC}" "${GEN_DIR}")
@@ -151,3 +152,8 @@ add_executable(checkpoint_m2_3
     checkpoint_m2_3.c++
 )
 target_link_libraries(checkpoint_m2_3 PRIVATE workerd_core pthread m)
+
+add_executable(checkpoint_m3_1
+    checkpoint_m3_1.c++
+)
+target_link_libraries(checkpoint_m3_1 PRIVATE workerd_core pthread m)

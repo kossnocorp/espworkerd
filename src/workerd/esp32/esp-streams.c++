@@ -197,6 +197,7 @@ class PerIsolateStreamsStateImpl final: public PerIsolateStreamsState {
   jsg::Value cppExports;
   jsg::Value readableStreamBrandSymbol;
   jsg::Value createBytesStreamHelper;
+  jsg::Value createPullStreamHelper;
   jsg::Value readableGetReaderFn;
   jsg::Value readerReadFn;
   jsg::Value readerCancelFn;
@@ -482,6 +483,22 @@ class PerIsolateStreamsStateImpl final: public PerIsolateStreamsState {
         "        },\n"
         "      });\n"
         "    },\n"
+        "    createPullStream(pullChunkFn, cancelFn) {\n"
+        "      return new RS({\n"
+        "        type: 'bytes',\n"
+        "        async pull(controller) {\n"
+        "          const chunk = await pullChunkFn();\n"
+        "          if (chunk === null || chunk === undefined) {\n"
+        "            controller.close();\n"
+        "          } else if (chunk.byteLength > 0) {\n"
+        "            controller.enqueue(chunk);\n"
+        "          }\n"
+        "        },\n"
+        "        cancel(reason) {\n"
+        "          return cancelFn(reason);\n"
+        "        },\n"
+        "      });\n"
+        "    },\n"
         "    consumeToAb(stream, limit) {\n"
         "      return consumeRec(stream, limit).then((rec) => rec.buffer);\n"
         "    },\n"
@@ -523,6 +540,8 @@ class PerIsolateStreamsStateImpl final: public PerIsolateStreamsState {
 
     createBytesStreamHelper =
         jsg::Value(ctx, JS_GetPropertyStr(ctx, helpers, "createBytesStream"), true);
+    createPullStreamHelper =
+        jsg::Value(ctx, JS_GetPropertyStr(ctx, helpers, "createPullStream"), true);
     consumeToAbHelper =
         jsg::Value(ctx, JS_GetPropertyStr(ctx, helpers, "consumeToAb"), true);
     JS_FreeValue(ctx, helpers);
@@ -700,6 +719,24 @@ jsg::JsValue createBytesReadableStream(jsg::Lock& js, kj::ArrayPtr<const kj::byt
     throw jsg::JsExceptionThrown();
   }
   return jsg::JsValue(ctx, stream, true);
+}
+
+ReadableStreamHandle createPullReadableStream(
+    jsg::Lock& js,
+    kj::Function<JSValue(jsg::Lock&, int, JSValueConst*)> pullChunkFn,
+    kj::Function<JSValue(jsg::Lock&, int, JSValueConst*)> cancelFn) {
+  auto& state = getState(js);
+  state.ensureCoreLoaded(js);
+  JSContext* ctx = js.getContext();
+
+  auto pullCb = js.makeNativeCallback(kj::mv(pullChunkFn));
+  auto cancelCb = js.makeNativeCallback(kj::mv(cancelFn));
+  JSValue args[2] = { pullCb.raw(), cancelCb.raw() };
+  JSValue stream = JS_Call(ctx, state.createPullStreamHelper.raw(), JS_UNDEFINED, 2, args);
+  if (JS_IsException(stream)) {
+    throw jsg::JsExceptionThrown();
+  }
+  return ReadableStreamHandle(jsg::Value(ctx, stream, true));
 }
 
 bool isReadableStreamDisturbed(jsg::Lock& js, const ReadableStreamHandle& stream) {

@@ -44,6 +44,10 @@ IoContext::IoContext(
 
 IoContext::~IoContext() noexcept(false) {
   liveness->ctx.store(nullptr, std::memory_order_release);
+  for (auto& cb: destroyCallbacks) {
+    cb();
+  }
+  destroyCallbacks.clear();
   for (auto& entry: activeTimers) {
     entry.value->cancelled = true;
     entry.value->callback = kj::none;

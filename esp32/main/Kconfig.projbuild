@@ -2,18 +2,51 @@ menu "Workerd ESP32 Configuration"
 
     choice WORKERD_NET_MODE
         prompt "Network Interface"
-        default WORKERD_NET_WIFI_AP
+        default WORKERD_NET_WIFI_PORTAL
         help
             Select how workerd-esp32 connects to the network.
 
+        config WORKERD_NET_WIFI_PORTAL
+            bool "Wi-Fi Captive Portal (browser setup + NVS persistence)"
         config WORKERD_NET_WIFI_AP
             bool "Wi-Fi SoftAP (standalone hotspot: workerd-esp32)"
         config WORKERD_NET_WIFI_STA
-            bool "Wi-Fi Station (connect to existing Wi-Fi)"
+            bool "Wi-Fi Station (compile-time SSID/password)"
         config WORKERD_NET_OPENETH
             bool "QEMU OpenEth Ethernet (for QEMU emulation)"
             depends on ETH_USE_OPENETH
     endchoice
+
+    config WORKERD_PORTAL_AP_PREFIX
+        string "Setup Portal SoftAP SSID Prefix"
+        default "workerd-setup-"
+        depends on WORKERD_NET_WIFI_PORTAL
+        help
+            Prefix for the temporary Captive Portal hotspot SSID (suffixed with last 4 MAC hex digits).
+
+    config WORKERD_PORTAL_AP_PASSWORD
+        string "Setup Portal SoftAP Password"
+        default ""
+        depends on WORKERD_NET_WIFI_PORTAL
+        help
+            Optional WPA2 password (>= 8 chars) for the setup hotspot. Leave empty for an open setup AP.
+
+    config WORKERD_PORTAL_STA_RETRIES
+        int "Saved Wi-Fi Reconnect Retries Before Falling Back to Portal"
+        default 10
+        range 1 50
+        depends on WORKERD_NET_WIFI_PORTAL
+        help
+            Number of STA connection attempts before falling back to Captive Portal mode.
+
+    config WORKERD_RESET_BUTTON_GPIO
+        int "BOOT / Wi-Fi Reset Button GPIO (-1 to disable)"
+        default 0 if IDF_TARGET_ESP32S3
+        default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6
+        default -1
+        depends on WORKERD_NET_WIFI_PORTAL
+        help
+            Active-low GPIO (BOOT button on standard DevKits). Hold 2s at boot or 3s at runtime to clear saved Wi-Fi credentials.
 
     config WORKERD_WIFI_SSID
         string "Wi-Fi SSID"

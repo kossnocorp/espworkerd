@@ -10,6 +10,7 @@
 #include <workerd/api/basics.h>
 #include <workerd/api/blob.h>
 #include <workerd/api/headers.h>
+#include <workerd/api/url-standard.h>
 #include <workerd/esp32/esp-streams.h>
 #include <workerd/io/compatibility-date.capnp.h>
 #include <workerd/jsg/jsg.h>
@@ -50,6 +51,9 @@ class Body: public jsg::Object {
     return kj::none;
   }
 
+  // Consumes and transfers the body storage (buffered bytes or ReadableStream) for outbound fetch().
+  kj::Maybe<Storage> takeStorageForFetch(jsg::Lock& js);
+
   jsg::Promise<kj::String> text(jsg::Lock& js);
   jsg::Promise<jsg::JsValue> json(jsg::Lock& js);
   jsg::Promise<jsg::JsValue> arrayBuffer(jsg::Lock& js);
@@ -89,21 +93,25 @@ struct RequestInitializerDict {
   jsg::Optional<Headers::Initializer> headers;
   jsg::Optional<kj::Maybe<Body::Initializer>> body;
   jsg::Optional<kj::Maybe<jsg::Ref<AbortSignal>>> signal;
+  jsg::Optional<kj::String> redirect;
 
-  JSG_STRUCT(method, headers, body, signal);
+  JSG_STRUCT(method, headers, body, signal, redirect);
 };
 
 class Request final: public Body {
  public:
+  enum class Redirect { FOLLOW, MANUAL, ERROR };
+
   Request(jsg::Lock& js,
       kj::HttpMethod method,
       kj::StringPtr url,
       jsg::Ref<Headers> headers,
       kj::Maybe<Body::ExtractedBody> body,
-      kj::Maybe<jsg::Ref<AbortSignal>> signal = kj::none);
+      kj::Maybe<jsg::Ref<AbortSignal>> signal = kj::none,
+      Redirect redirect = Redirect::FOLLOW);
 
   using InitializerDict = RequestInitializerDict;
-  using Info = kj::OneOf<jsg::Ref<Request>, kj::String>;
+  using Info = kj::OneOf<jsg::Ref<Request>, jsg::Ref<url::URL>, kj::String>;
   using Initializer = kj::OneOf<InitializerDict, jsg::Ref<Request>>;
 
   static jsg::Ref<Request> constructor(
@@ -114,8 +122,12 @@ class Request final: public Body {
   kj::HttpMethod getMethodEnum() const {
     return method;
   }
+  Redirect getRedirectEnum() const {
+    return redirect;
+  }
   kj::ArrayPtr<const char> getMethod();
   kj::StringPtr getUrl();
+  kj::StringPtr getRedirect() const;
   jsg::Ref<Headers> getHeaders(jsg::Lock& js);
   jsg::Ref<AbortSignal> getSignal(jsg::Lock& js);
 
@@ -126,6 +138,7 @@ class Request final: public Body {
     JSG_METHOD(clone);
     JSG_READONLY_PROTOTYPE_PROPERTY(method, getMethod);
     JSG_READONLY_PROTOTYPE_PROPERTY(url, getUrl);
+    JSG_READONLY_PROTOTYPE_PROPERTY(redirect, getRedirect);
     JSG_READONLY_PROTOTYPE_PROPERTY(headers, getHeaders);
     JSG_READONLY_PROTOTYPE_PROPERTY(signal, getSignal);
   }
@@ -140,6 +153,7 @@ class Request final: public Body {
   kj::String url;
   jsg::Ref<Headers> headers;
   jsg::Ref<AbortSignal> signal;
+  Redirect redirect;
 };
 
 class Response final: public Body {
@@ -148,7 +162,9 @@ class Response final: public Body {
       int statusCode,
       kj::Maybe<kj::String> statusText,
       jsg::Ref<Headers> headers,
-      kj::Maybe<Body::ExtractedBody> body);
+      kj::Maybe<Body::ExtractedBody> body,
+      kj::String url = kj::str(""),
+      bool redirected = false);
 
   struct InitializerDict {
     jsg::Optional<int> status;
@@ -186,10 +202,10 @@ class Response final: public Body {
     return statusCode >= 200 && statusCode <= 299;
   }
   bool getRedirected() const {
-    return false;
+    return redirected;
   }
   kj::StringPtr getUrl() const {
-    return ""_kj;
+    return url;
   }
   kj::StringPtr getType() const {
     return statusCode == 0 ? "error"_kj : "default"_kj;
@@ -219,6 +235,8 @@ class Response final: public Body {
   int statusCode;
   kj::Maybe<kj::String> statusText;
   jsg::Ref<Headers> headers;
+  kj::String url;
+  bool redirected = false;
 };
 
 }  // namespace workerd::api

@@ -8,16 +8,21 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_netif.h>
+#include <esp_netif_sntp.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
 #include <nvs_flash.h>
 
+#include <ctime>
+
 #if defined(CONFIG_WORKERD_NET_OPENETH)
 #include <esp_eth.h>
 #include <esp_eth_mac_openeth.h>
 #include <esp_eth_netif_glue.h>
+#elif defined(CONFIG_WORKERD_NET_WIFI_PORTAL)
+#include "wifi_portal.h"
 #else
 #include <esp_wifi.h>
 #endif
@@ -42,6 +47,35 @@ export default {
         pathname: url.pathname,
         query: Object.fromEntries(url.searchParams.entries()),
         userAgent: request.headers.get("user-agent"),
+        now: new Date().toISOString(),
+      });
+    }
+    if (url.pathname === "/fetch") {
+      const target = url.searchParams.get("url") || "https://cloudflare.com/cdn-cgi/trace";
+      const timeoutMs = Math.min(15000, Math.max(100, Number(url.searchParams.get("timeout") || "10000")));
+      const upstream = await fetch(target, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (url.searchParams.get("raw") === "1") {
+        return new Response(upstream.body, {
+          status: upstream.status,
+          headers: {
+            "Content-Type": upstream.headers.get("content-type") || "text/plain; charset=utf-8",
+            "X-Powered-By": "workerd-esp32",
+          },
+        });
+      }
+      const text = await upstream.text();
+      return Response.json({
+        target,
+        status: upstream.status,
+        ok: upstream.ok,
+        url: upstream.url,
+        redirected: upstream.redirected,
+        contentType: upstream.headers.get("content-type"),
+        bodyLength: text.length,
+        bodyPreview: text.slice(0, 256),
+        now: new Date().toISOString(),
       });
     }
     if (url.pathname === "/delay") {
@@ -99,6 +133,27 @@ void onGotIp(void*, esp_event_base_t, int32_t, void* eventData) {
   }
 }
 
+void syncTimeWithSntp() {
+  ESP_LOGI(TAG, "Syncing clock via SNTP (time.cloudflare.com)...");
+  esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("time.cloudflare.com");
+  esp_err_t initErr = esp_netif_sntp_init(&cfg);
+  if (initErr != ESP_OK) {
+    ESP_LOGW(TAG, "SNTP init skipped: %s", esp_err_to_name(initErr));
+    return;
+  }
+  if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(3000)) == ESP_OK) {
+    time_t now = 0;
+    struct tm tmUtc = {};
+    time(&now);
+    gmtime_r(&now, &tmUtc);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tmUtc);
+    ESP_LOGI(TAG, "SNTP time synced: %s", buf);
+  } else {
+    ESP_LOGW(TAG, "SNTP sync timed out (continuing with unsynced clock)");
+  }
+}
+
 #if defined(CONFIG_WORKERD_NET_OPENETH)
 
 void initNetwork() {
@@ -123,7 +178,20 @@ void initNetwork() {
   ESP_ERROR_CHECK(esp_eth_start(ethHandle));
 
   ESP_LOGI(TAG, "Waiting for DHCP IP on OpenEth...");
-  xEventGroupWaitBits(sNetEventGroup, kGotIpBit, pdFALSE, pdTRUE, pdMS_TO_TICKS(15000));
+  EventBits_t bits = xEventGroupWaitBits(sNetEventGroup, kGotIpBit, pdFALSE, pdTRUE, pdMS_TO_TICKS(15000));
+  if (bits & kGotIpBit) {
+    syncTimeWithSntp();
+  }
+}
+
+#elif defined(CONFIG_WORKERD_NET_WIFI_PORTAL)
+
+void initNetwork() {
+  auto res = workerd::esp32::connectWifiWithCaptivePortal();
+  if (res.connected) {
+    ESP_LOGI(TAG, "Wi-Fi ready! Reach workerd at http://" IPSTR "/", IP2STR(&res.ip));
+    syncTimeWithSntp();
+  }
 }
 
 #elif defined(CONFIG_WORKERD_NET_WIFI_STA)
@@ -154,7 +222,10 @@ void initNetwork() {
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifiCfg));
   ESP_ERROR_CHECK(esp_wifi_start());
 
-  xEventGroupWaitBits(sNetEventGroup, kGotIpBit, pdFALSE, pdTRUE, pdMS_TO_TICKS(20000));
+  EventBits_t bits = xEventGroupWaitBits(sNetEventGroup, kGotIpBit, pdFALSE, pdTRUE, pdMS_TO_TICKS(20000));
+  if (bits & kGotIpBit) {
+    syncTimeWithSntp();
+  }
 }
 
 #else  // CONFIG_WORKERD_NET_WIFI_AP

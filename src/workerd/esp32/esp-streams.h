@@ -72,6 +72,15 @@ bool isReadableStream(jsg::Lock& js, JSValueConst val);
 // Creates a byte-capable ReadableStream that yields `bytes` and then closes.
 jsg::JsValue createBytesReadableStream(jsg::Lock& js, kj::ArrayPtr<const kj::byte> bytes);
 
+// Creates a byte-capable pull-based ReadableStream backed by C++ callbacks:
+// - `pullChunkFn` is invoked on pull() and must return a JSValue (or JS Promise) resolving to
+//   either a Uint8Array chunk or null/undefined on EOF (or rejecting on error).
+// - `cancelFn` is invoked on cancel(reason) and returns a JSValue (e.g. JS_UNDEFINED).
+ReadableStreamHandle createPullReadableStream(
+    jsg::Lock& js,
+    kj::Function<JSValue(jsg::Lock&, int, JSValueConst*)> pullChunkFn,
+    kj::Function<JSValue(jsg::Lock&, int, JSValueConst*)> cancelFn);
+
 // Queries ReadableStream disturbed/locked state via cppExports.
 bool isReadableStreamDisturbed(jsg::Lock& js, const ReadableStreamHandle& stream);
 bool isReadableStreamLocked(jsg::Lock& js, const ReadableStreamHandle& stream);

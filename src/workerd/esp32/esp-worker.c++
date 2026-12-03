@@ -10,6 +10,7 @@
 #include <workerd/api/headers.h>
 #include <workerd/api/http.h>
 #include <workerd/api/url-standard.h>
+#include <workerd/esp32/esp-fetch.h>
 #include <workerd/esp32/esp-streams.h>
 #include <workerd/io/features.h>
 
@@ -370,6 +371,7 @@ Worker::Isolate::Isolate(size_t memoryLimitBytes, size_t maxStackBytes) {
   jsg::registerResourceType<api::Body>(js, "Body", featureFlags);
   jsg::registerResourceType<api::Request>(js, "Request", featureFlags);
   jsg::registerResourceType<api::Response>(js, "Response", featureFlags);
+  esp32::installFetchGlobal(js);
   jsg::registerResourceTypeWithVisibility<ExecutionContext>(
       js, "ExecutionContext", /*exposeGlobal=*/false);
 

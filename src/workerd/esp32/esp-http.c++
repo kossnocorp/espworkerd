@@ -178,6 +178,24 @@ kj::Maybe<Body::ExtractedBody> Body::cloneBody(jsg::Lock& js) {
   return kj::none;
 }
 
+kj::Maybe<Body::Storage> Body::takeStorageForFetch(jsg::Lock& js) {
+  KJ_IF_SOME(s, bodyStorage) {
+    if (s.is<esp32::ReadableStreamHandle>()) {
+      auto& stream = s.get<esp32::ReadableStreamHandle>();
+      JSG_REQUIRE(!bodyUsed && !esp32::isReadableStreamDisturbed(js, stream) &&
+                      !esp32::isReadableStreamLocked(js, stream),
+          TypeError, "Cannot fetch a Request whose body has already been used or locked.");
+    } else {
+      JSG_REQUIRE(!bodyUsed, TypeError, "Cannot fetch a Request whose body has already been used.");
+    }
+    bodyUsed = true;
+    auto out = kj::mv(s);
+    bodyStorage = kj::none;
+    return out;
+  }
+  return kj::none;
+}
+
 kj::Maybe<esp32::ReadableStreamHandle> Body::tryTakeStream(jsg::Lock& js) {
   KJ_IF_SOME(s, bodyStorage) {
     KJ_IF_SOME(stream, s.tryGet<esp32::ReadableStreamHandle>()) {
@@ -310,12 +328,24 @@ jsg::Promise<jsg::Ref<Blob>> Body::blob(jsg::Lock& js) {
 // Request
 // -----------------------------------------------------------------------------
 
+namespace {
+
+Request::Redirect parseRedirectOrThrow(kj::StringPtr s) {
+  if (s == "follow"_kj) return Request::Redirect::FOLLOW;
+  if (s == "manual"_kj) return Request::Redirect::MANUAL;
+  if (s == "error"_kj) return Request::Redirect::ERROR;
+  JSG_FAIL_REQUIRE(TypeError, "Invalid redirect mode: ", s);
+}
+
+}  // namespace
+
 Request::Request(jsg::Lock& js,
     kj::HttpMethod method,
     kj::StringPtr url,
     jsg::Ref<Headers> headers,
     kj::Maybe<Body::ExtractedBody> body,
-    kj::Maybe<jsg::Ref<AbortSignal>> signal)
+    kj::Maybe<jsg::Ref<AbortSignal>> signal,
+    Redirect redirect)
     : Body(kj::mv(body), *headers),
       method(method),
       url(kj::str(url)),
@@ -325,7 +355,8 @@ Request::Request(jsg::Lock& js,
           return kj::mv(s);
         }
         return js.alloc<AbortSignal>();
-      }()) {}
+      }()),
+      redirect(redirect) {}
 
 jsg::Ref<Request> Request::constructor(
     jsg::Lock& js, Info input, jsg::Optional<Initializer> init) {
@@ -334,10 +365,14 @@ jsg::Ref<Request> Request::constructor(
   jsg::Ref<Headers> headers = js.alloc<Headers>();
   kj::Maybe<Body::ExtractedBody> body = kj::none;
   kj::Maybe<jsg::Ref<AbortSignal>> inputSignal = kj::none;
+  Redirect redirect = Redirect::FOLLOW;
 
   KJ_SWITCH_ONEOF(input) {
     KJ_CASE_ONEOF(str, kj::String) {
       url = kj::mv(str);
+    }
+    KJ_CASE_ONEOF(urlObj, jsg::Ref<url::URL>) {
+      url = kj::str(urlObj->getHref());
     }
     KJ_CASE_ONEOF(req, jsg::Ref<Request>) {
       method = req->method;
@@ -345,6 +380,7 @@ jsg::Ref<Request> Request::constructor(
       headers = req->headers->clone(js);
       body = req->cloneBody(js);
       inputSignal = req->signal.addRef();
+      redirect = req->redirect;
     }
   }
 
@@ -373,12 +409,16 @@ jsg::Ref<Request> Request::constructor(
             inputSignal = kj::none;
           }
         }
+        KJ_IF_SOME(r, dict.redirect) {
+          redirect = parseRedirectOrThrow(r);
+        }
       }
       KJ_CASE_ONEOF(req, jsg::Ref<Request>) {
         method = req->method;
         headers = req->headers->clone(js);
         body = req->cloneBody(js);
         inputSignal = req->signal.addRef();
+        redirect = req->redirect;
       }
     }
   }
@@ -389,13 +429,13 @@ jsg::Ref<Request> Request::constructor(
   }
 
   return js.alloc<Request>(
-      js, method, url, kj::mv(headers), kj::mv(body), kj::mv(dependentSignal));
+      js, method, url, kj::mv(headers), kj::mv(body), kj::mv(dependentSignal), redirect);
 }
 
 jsg::Ref<Request> Request::clone(jsg::Lock& js) {
   JSG_REQUIRE(!getBodyUsed(js), TypeError, "Cannot clone a Request whose body has already been used.");
   return js.alloc<Request>(js, method, url, headers->clone(js), cloneBody(js),
-      AbortSignal::any(js, kj::arr(signal.addRef())));
+      AbortSignal::any(js, kj::arr(signal.addRef())), redirect);
 }
 
 kj::ArrayPtr<const char> Request::getMethod() {
@@ -404,6 +444,15 @@ kj::ArrayPtr<const char> Request::getMethod() {
 
 kj::StringPtr Request::getUrl() {
   return url;
+}
+
+kj::StringPtr Request::getRedirect() const {
+  switch (redirect) {
+    case Redirect::FOLLOW: return "follow"_kj;
+    case Redirect::MANUAL: return "manual"_kj;
+    case Redirect::ERROR: return "error"_kj;
+  }
+  return "follow"_kj;
 }
 
 jsg::Ref<Headers> Request::getHeaders(jsg::Lock& js) {
@@ -426,11 +475,15 @@ Response::Response(jsg::Lock& js,
     int statusCode,
     kj::Maybe<kj::String> statusText,
     jsg::Ref<Headers> headers,
-    kj::Maybe<Body::ExtractedBody> body)
+    kj::Maybe<Body::ExtractedBody> body,
+    kj::String url,
+    bool redirected)
     : Body(kj::mv(body), *headers),
       statusCode(statusCode),
       statusText(kj::mv(statusText)),
-      headers(kj::mv(headers)) {}
+      headers(kj::mv(headers)),
+      url(kj::mv(url)),
+      redirected(redirected) {}
 
 jsg::Ref<Response> Response::constructor(jsg::Lock& js,
     jsg::Optional<kj::Maybe<Body::Initializer>> bodyInit,
@@ -519,7 +572,8 @@ jsg::Ref<Response> Response::clone(jsg::Lock& js) {
   KJ_IF_SOME(s, statusText) {
     st = kj::str(s);
   }
-  return js.alloc<Response>(js, statusCode, kj::mv(st), headers->clone(js), cloneBody(js));
+  return js.alloc<Response>(js, statusCode, kj::mv(st), headers->clone(js), cloneBody(js),
+      kj::str(url), redirected);
 }
 
 kj::StringPtr Response::getStatusText() const {

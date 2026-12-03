@@ -28,6 +28,7 @@ idf_component_register(
         "${WORKERD_SRC}/workerd/esp32/esp-io-context.c++"
         "${WORKERD_SRC}/workerd/esp32/esp-streams.c++"
         "${WORKERD_SRC}/workerd/esp32/esp-http.c++"
+        "${WORKERD_SRC}/workerd/esp32/esp-fetch.c++"
         "${WORKERD_SRC}/workerd/esp32/esp-worker.c++"
         "${WORKERD_SRC}/workerd/esp32/esp-http-server.c++"
     INCLUDE_DIRS
@@ -38,7 +39,9 @@ idf_component_register(
         quickjs_ng
         ada_url
         esp_timer
+        esp_http_client
         esp_http_server
+        mbedtls
         freertos
 )
 

@@ -166,6 +166,12 @@ class IoContext final: private kj::TaskSet::ErrorHandler {
     return waitUntilTasks.onEmpty();
   }
 
+  // Registers a cleanup callback invoked when this IoContext is destroyed (e.g., to cancel
+  // any unconsumed outbound fetch() connections when the Worker request finishes).
+  void onDestroy(kj::Function<void()> cb) {
+    destroyCallbacks.add(kj::mv(cb));
+  }
+
   // RAII scope making an IoContext current on the calling thread.
   class Scope {
    public:
@@ -205,6 +211,7 @@ class IoContext final: private kj::TaskSet::ErrorHandler {
   kj::Arc<IoCrossContextExecutor::Liveness> liveness;
   TimeoutId::Generator internalTimeoutIdGenerator;
   kj::HashMap<TimeoutId::ValueType, kj::Own<TimerEntry>> activeTimers;
+  kj::Vector<kj::Function<void()>> destroyCallbacks;
   kj::TaskSet ioTasks;
   kj::TaskSet waitUntilTasks;
 };

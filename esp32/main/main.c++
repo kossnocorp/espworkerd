@@ -2,6 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
+#include "admin_server.h"
+#include "board_id.h"
+#include "worker_store.h"
+
 #include <workerd/esp32/esp-http-server.h>
 
 #include <esp_event.h>
@@ -31,7 +35,7 @@
 
 namespace {
 
-const char* TAG = "workerd-esp32";
+const char* TAG = "espworkerd";
 
 constexpr const char* kWorkerModule = R"JS(
 export default {
@@ -40,7 +44,9 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/info") {
       return Response.json({
-        runtime: "workerd-esp32",
+        runtime: env.BOARD,
+        boardId: env.BOARD_ID,
+        chip: env.CHIP,
         engine: "QuickJS-NG",
         method: request.method,
         url: url.href,
@@ -61,7 +67,7 @@ export default {
           status: upstream.status,
           headers: {
             "Content-Type": upstream.headers.get("content-type") || "text/plain; charset=utf-8",
-            "X-Powered-By": "workerd-esp32",
+            "X-Powered-By": "espworkerd",
           },
         });
       }
@@ -85,7 +91,7 @@ export default {
       const encoded = new TextEncoder().encode(`Delayed ${ms}ms (${sig.reason.name}) on ESP32!`);
       const blob = new Blob([encoded], { type: "text/plain; charset=utf-8" });
       return new Response(new TextDecoder().decode(await blob.bytes()), {
-        headers: { "X-Powered-By": "workerd-esp32" },
+        headers: { "X-Powered-By": "espworkerd" },
       });
     }
     if (url.pathname === "/stream") {
@@ -107,7 +113,7 @@ export default {
         status: 200,
         headers: {
           "Content-Type": "text/plain; charset=utf-8",
-          "X-Powered-By": "workerd-esp32",
+          "X-Powered-By": "espworkerd",
         },
       });
     }
@@ -115,7 +121,7 @@ export default {
       status: 200,
       headers: {
         "Content-Type": "text/plain; charset=utf-8",
-        "X-Powered-By": "workerd-esp32",
+        "X-Powered-By": "espworkerd",
       },
     });
   }
@@ -173,6 +179,7 @@ void initNetwork() {
   esp_eth_config_t ethCfg = ETH_DEFAULT_CONFIG(mac, phy);
   esp_eth_handle_t ethHandle = nullptr;
   ESP_ERROR_CHECK(esp_eth_driver_install(&ethCfg, &ethHandle));
+  esp_netif_set_hostname(ethNetif, workerd::esp32::boardId());
   ESP_ERROR_CHECK(esp_netif_attach(ethNetif, esp_eth_new_netif_glue(ethHandle)));
   ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &onGotIp, nullptr));
   ESP_ERROR_CHECK(esp_eth_start(ethHandle));
@@ -205,7 +212,8 @@ void onWifiEvent(void*, esp_event_base_t, int32_t eventId, void*) {
 void initNetwork() {
   ESP_LOGI(TAG, "Initializing Wi-Fi STA (SSID: %s)...", CONFIG_WORKERD_WIFI_SSID);
   sNetEventGroup = xEventGroupCreate();
-  esp_netif_create_default_wifi_sta();
+  esp_netif_t* staNetif = esp_netif_create_default_wifi_sta();
+  esp_netif_set_hostname(staNetif, workerd::esp32::boardId());
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -231,16 +239,18 @@ void initNetwork() {
 #else  // CONFIG_WORKERD_NET_WIFI_AP
 
 void initNetwork() {
-  ESP_LOGI(TAG, "Initializing Wi-Fi SoftAP (SSID: %s, IP: 192.168.4.1)...", CONFIG_WORKERD_WIFI_SSID);
+  const char* apSsid = (std::strlen(CONFIG_WORKERD_WIFI_SSID) > 0)
+      ? CONFIG_WORKERD_WIFI_SSID
+      : workerd::esp32::boardId();
+  ESP_LOGI(TAG, "Initializing Wi-Fi SoftAP (SSID: %s, IP: 192.168.4.1)...", apSsid);
   esp_netif_create_default_wifi_ap();
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
   wifi_config_t wifiCfg{};
-  std::strncpy(reinterpret_cast<char*>(wifiCfg.ap.ssid), CONFIG_WORKERD_WIFI_SSID,
-      sizeof(wifiCfg.ap.ssid) - 1);
-  wifiCfg.ap.ssid_len = static_cast<uint8_t>(std::strlen(CONFIG_WORKERD_WIFI_SSID));
+  std::strncpy(reinterpret_cast<char*>(wifiCfg.ap.ssid), apSsid, sizeof(wifiCfg.ap.ssid) - 1);
+  wifiCfg.ap.ssid_len = static_cast<uint8_t>(std::strlen(apSsid));
   wifiCfg.ap.max_connection = 4;
   if (std::strlen(CONFIG_WORKERD_WIFI_PASSWORD) >= 8) {
     std::strncpy(reinterpret_cast<char*>(wifiCfg.ap.password), CONFIG_WORKERD_WIFI_PASSWORD,
@@ -258,11 +268,15 @@ void initNetwork() {
 #endif
 
 workerd::esp32::EspHttpServer* sServer = nullptr;
+#if defined(CONFIG_WORKERD_ADMIN_ENABLE)
+workerd::esp32::AdminServer* sAdminServer = nullptr;
+#endif
 
 }  // namespace
 
 extern "C" void app_main(void) {
-  ESP_LOGI(TAG, "=== workerd on ESP32 (QuickJS-NG + KJ + esp_http_server) ===");
+  ESP_LOGI(TAG, "=== %s (%s, board id %s) — workerd on QuickJS-NG + KJ + esp_http_server ===",
+      workerd::esp32::boardFamily(), workerd::esp32::chipName(), workerd::esp32::boardId());
   ESP_LOGI(TAG, "Free heap at boot: internal %lu bytes, PSRAM %lu bytes",
       (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
       (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -274,26 +288,91 @@ extern "C" void app_main(void) {
   }
   ESP_ERROR_CHECK(ret);
 
+  // Mount SPIFFS partition for persisted worker.js (formats automatically on first boot).
+  workerd::esp32::initWorkerStore();
+
   ESP_ERROR_CHECK(esp_netif_init());
   ESP_ERROR_CHECK(esp_event_loop_create_default());
 
   initNetwork();
 
   size_t psramFree = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  size_t maxWorkerBytes = static_cast<size_t>(CONFIG_WORKERD_MAX_WORKER_BYTES);
+
+  // Determine whether to boot a persisted /spiffs/worker.js or fall back to built-in default.
+  kj::Maybe<kj::String> savedWorker;
+  bool bootFallback = false;
+  if (workerd::esp32::wasPreviousWorkerBootCrash()) {
+    ESP_LOGW(TAG,
+        "Previous boot crashed while loading /spiffs/worker.js — falling back to built-in Worker!");
+    workerd::esp32::clearWorkerBootPending();
+    bootFallback = true;
+  } else {
+    savedWorker = workerd::esp32::loadSavedWorker(maxWorkerBytes);
+  }
 
   workerd::esp32::EspHttpServerConfig serverCfg;
   serverCfg.port = static_cast<uint16_t>(CONFIG_WORKERD_HTTP_PORT);
-  serverCfg.workerModuleCode = kWorkerModule;
   serverCfg.workerModuleName = "worker.js"_kj;
   serverCfg.jsMemoryLimitBytes = (psramFree >= 1024 * 1024) ? (1024 * 1024) : (256 * 1024);
   serverCfg.jsMaxStackBytes = 16 * 1024;
+  serverCfg.jsCpuLimitMs = static_cast<uint64_t>(CONFIG_WORKERD_JS_CPU_LIMIT_MS);
   serverCfg.workerTaskStackBytes = 28 * 1024;
+  serverCfg.bootFallback = bootFallback;
 
-  sServer = new workerd::esp32::EspHttpServer(serverCfg);
-  ESP_ERROR_CHECK(sServer->start());
+  // Board identity exposed to every Worker (built-in or uploaded) as `env`.
+  auto envJson = kj::str("{\"BOARD\":\"", workerd::esp32::boardFamily(),
+      "\",\"BOARD_ID\":\"", workerd::esp32::boardId(),
+      "\",\"CHIP\":\"", workerd::esp32::chipName(), "\"}");
+  serverCfg.envJson = envJson.asPtr();
+
+  esp_err_t startErr = ESP_FAIL;
+  KJ_IF_SOME(code, savedWorker) {
+    workerd::esp32::markWorkerBootPending();
+    serverCfg.workerModuleCode = code;
+    serverCfg.initialSourceLabel = "flash"_kj;
+    sServer = new workerd::esp32::EspHttpServer(serverCfg);
+    startErr = sServer->start();
+    workerd::esp32::clearWorkerBootPending();
+    if (startErr != ESP_OK) {
+      ESP_LOGW(TAG,
+          "Saved /spiffs/worker.js failed to initialize — falling back to built-in Worker!");
+      delete sServer;
+      sServer = nullptr;
+      bootFallback = true;
+    }
+  }
+
+  if (startErr != ESP_OK) {
+    serverCfg.workerModuleCode = kWorkerModule;
+    serverCfg.initialSourceLabel = "builtin"_kj;
+    serverCfg.bootFallback = bootFallback;
+    sServer = new workerd::esp32::EspHttpServer(serverCfg);
+    ESP_ERROR_CHECK(sServer->start());
+  }
+
+#if defined(CONFIG_WORKERD_ADMIN_ENABLE)
+  workerd::esp32::AdminServerConfig adminCfg;
+  adminCfg.port = static_cast<uint16_t>(CONFIG_WORKERD_ADMIN_PORT);
+  adminCfg.maxWorkerBytes = maxWorkerBytes;
+  adminCfg.defaultWorkerCode = kWorkerModule;
+  adminCfg.workerServer = sServer;
+  sAdminServer = new workerd::esp32::AdminServer(adminCfg);
+  esp_err_t adminErr = sAdminServer->start();
+  if (adminErr != ESP_OK) {
+    ESP_LOGW(TAG, "Admin server failed to start on port %u: %s",
+        (unsigned)adminCfg.port, esp_err_to_name(adminErr));
+  }
+#endif
 
   ESP_LOGI(TAG,
-      "READY! Send GET / to receive 'Hello from ESP32!' (free internal: %lu bytes, PSRAM: %lu bytes)",
+      "READY! Worker on :%u, Admin Studio on :%u (free internal: %lu bytes, PSRAM: %lu bytes)",
+      (unsigned)CONFIG_WORKERD_HTTP_PORT,
+#if defined(CONFIG_WORKERD_ADMIN_ENABLE)
+      (unsigned)CONFIG_WORKERD_ADMIN_PORT,
+#else
+      0u,
+#endif
       (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
       (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }

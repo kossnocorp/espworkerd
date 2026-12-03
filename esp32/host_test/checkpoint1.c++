@@ -60,7 +60,7 @@ class TestResponse final: public jsg::Object {
 };
 
 int main() {
-  std::printf("=== workerd-esp32 Host Checkpoint 1 (JSG on QuickJS-NG) ===\n");
+  std::printf("=== espworkerd Host Checkpoint 1 (JSG on QuickJS-NG) ===\n");
 
   jsg::IsolateBase isolate(512 * 1024, 64 * 1024);
   jsg::Lock js(isolate, isolate.getDefaultContext());

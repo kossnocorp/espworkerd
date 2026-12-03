@@ -14,7 +14,7 @@
 #include <cstring>
 
 int main() {
-  std::printf("=== workerd-esp32 Host Checkpoint 0 ===\n");
+  std::printf("=== espworkerd Host Checkpoint 0 ===\n");
 
   // 1. Test KJ EventLoop + EspEventPort + kj::Timer + kj::HttpHeaders
   workerd::esp32::EspEventPort eventPort;

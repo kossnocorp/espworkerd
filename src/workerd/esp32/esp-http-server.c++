@@ -12,6 +12,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
 #include <kj/debug.h>
@@ -49,6 +50,20 @@ struct PendingHttpRequest {
 
   SemaphoreHandle_t headersSem = nullptr;     // signals headers (+ buffered body) ready
   SemaphoreHandle_t workerDoneSem = nullptr;  // signals Worker task finished touching `pending`
+};
+
+struct PendingReloadRequest {
+  kj::StringPtr newCode;
+  kj::StringPtr sourceLabel;
+  esp_err_t result = ESP_FAIL;
+  kj::String error;
+  SemaphoreHandle_t doneSem = nullptr;
+};
+
+struct WorkerQueueItem {
+  enum class Kind : uint8_t { STOP, HTTP_REQUEST, RELOAD };
+  Kind kind = Kind::STOP;
+  void* ptr = nullptr;
 };
 
 class BufferInputStream final: public kj::AsyncInputStream {
@@ -227,8 +242,13 @@ struct EspHttpServer::Impl {
   EspHttpServerConfig config;
   kj::String workerCode;
   kj::String workerName;
+  kj::String sourceLabel;
   kj::Maybe<kj::String> envJson;
+  uint32_t reloadCount = 0;
+  int64_t startedAtUs = 0;
+  bool bootFallback = false;
 
+  SemaphoreHandle_t stateMutex = nullptr;
   QueueHandle_t reqQueue = nullptr;
   SemaphoreHandle_t readySem = nullptr;
   TaskHandle_t workerTask = nullptr;
@@ -240,6 +260,32 @@ struct EspHttpServer::Impl {
     auto* self = static_cast<Impl*>(arg);
     self->runWorkerLoop();
     vTaskDelete(nullptr);
+  }
+
+  struct ActiveWorker {
+    kj::Own<const workerd::Worker::Isolate> isolate;
+    kj::Own<const workerd::Worker::Script> script;
+    kj::Own<const workerd::Worker> worker;
+    kj::Own<workerd::WorkerInterface> entrypoint;
+  };
+
+  ActiveWorker buildWorker(kj::StringPtr code, kj::Timer& timer, const kj::HttpHeaderTable& headerTable) {
+    auto isolate = kj::atomicRefcounted<workerd::Worker::Isolate>(
+        config.jsMemoryLimitBytes, config.jsMaxStackBytes, config.jsCpuLimitMs);
+    auto script = kj::atomicRefcounted<workerd::Worker::Script>(
+        kj::atomicAddRef(*isolate), code, workerName);
+
+    kj::Maybe<kj::String> envCopy;
+    KJ_IF_SOME(e, envJson) {
+      envCopy = kj::str(e);
+    }
+    auto worker = kj::atomicRefcounted<workerd::Worker>(
+        kj::atomicAddRef(*script), kj::mv(envCopy));
+    auto entrypoint = workerd::newEspWorkerEntrypoint(
+        kj::atomicAddRef(*worker), timer, headerTable);
+
+    return ActiveWorker{
+        kj::mv(isolate), kj::mv(script), kj::mv(worker), kj::mv(entrypoint)};
   }
 
   void runWorkerLoop() {
@@ -254,19 +300,8 @@ struct EspHttpServer::Impl {
       kj::WaitScope waitScope(loop);
       kj::HttpHeaderTable headerTable;
 
-      auto isolate = kj::atomicRefcounted<workerd::Worker::Isolate>(
-          config.jsMemoryLimitBytes, config.jsMaxStackBytes);
-      auto script = kj::atomicRefcounted<workerd::Worker::Script>(
-          kj::atomicAddRef(*isolate), workerCode, workerName);
-
-      kj::Maybe<kj::String> envCopy;
-      KJ_IF_SOME(e, envJson) {
-        envCopy = kj::str(e);
-      }
-      auto worker = kj::atomicRefcounted<workerd::Worker>(
-          kj::atomicAddRef(*script), kj::mv(envCopy));
-      auto entrypoint = workerd::newEspWorkerEntrypoint(
-          kj::atomicAddRef(*worker), eventPort.getTimer(), headerTable);
+      kj::Maybe<ActiveWorker> active = buildWorker(workerCode, eventPort.getTimer(), headerTable);
+      startedAtUs = esp_timer_get_time();
 
       ESP_LOGI(TAG,
           "workerd Worker initialized! Free internal: %lu bytes (min: %lu), PSRAM: %lu bytes (JS limit: %lu bytes)",
@@ -278,49 +313,129 @@ struct EspHttpServer::Impl {
       workerReady = true;
       xSemaphoreGive(readySem);
 
-      // Process incoming HTTP requests sequentially on the KJ EventLoop.
-      PendingHttpRequest* pending = nullptr;
+      // Process incoming HTTP requests and hot-reload commands sequentially on the KJ EventLoop.
+      WorkerQueueItem item{};
       while (!stopping) {
-        if (xQueueReceive(reqQueue, &pending, pdMS_TO_TICKS(100)) == pdTRUE) {
-          if (pending == nullptr) {
-            break;
-          }
-          bool headersAlreadySignaled = false;
-          try {
-            // Sync kj::Timer to current esp_timer wall clock before scheduling any request timers.
-            eventPort.poll();
-            kj::HttpHeaders kjHeaders(headerTable);
-            for (const auto& hdr: pending->reqHeaders) {
-              kjHeaders.addPtrPtr(hdr.name, hdr.value);
-            }
-            BufferInputStream bodyStream(pending->reqBody.asPtr());
-            PendingResponseCapture capture(*pending);
-
-            entrypoint->request(
-                pending->method, pending->url, kjHeaders, bodyStream, capture)
-                .wait(waitScope);
-            headersAlreadySignaled = capture.headersSignaled();
-          } catch (kj::Exception& e) {
-            ESP_LOGE(TAG, "Dispatch exception: %s", e.getDescription().cStr());
-            if (!pending->isChunked) {
-              pending->statusCode = 500;
-              pending->statusLine = kj::str("500 Internal Server Error");
-              auto msg = kj::str("Internal error: ", e.getDescription());
-              pending->respBody.clear();
-              pending->respBody.addAll(msg.asBytes());
-            }
-          }
-          if (!headersAlreadySignaled && !pending->isChunked) {
-            xSemaphoreGive(pending->headersSem);
-          }
-          xSemaphoreGive(pending->workerDoneSem);
+        if (xQueueReceive(reqQueue, &item, pdMS_TO_TICKS(100)) != pdTRUE) {
+          continue;
         }
+        if (item.kind == WorkerQueueItem::Kind::STOP || item.ptr == nullptr) {
+          break;
+        }
+
+        if (item.kind == WorkerQueueItem::Kind::RELOAD) {
+          auto* reload = static_cast<PendingReloadRequest*>(item.ptr);
+          handleReload(active, *reload, eventPort.getTimer(), headerTable);
+          xSemaphoreGive(reload->doneSem);
+          continue;
+        }
+
+        auto* pending = static_cast<PendingHttpRequest*>(item.ptr);
+        bool headersAlreadySignaled = false;
+        try {
+          // Sync kj::Timer to current esp_timer wall clock before scheduling any request timers.
+          eventPort.poll();
+          kj::HttpHeaders kjHeaders(headerTable);
+          for (const auto& hdr: pending->reqHeaders) {
+            kjHeaders.addPtrPtr(hdr.name, hdr.value);
+          }
+          BufferInputStream bodyStream(pending->reqBody.asPtr());
+          PendingResponseCapture capture(*pending);
+
+          KJ_ASSERT_NONNULL(active).entrypoint->request(
+              pending->method, pending->url, kjHeaders, bodyStream, capture)
+              .wait(waitScope);
+          headersAlreadySignaled = capture.headersSignaled();
+        } catch (kj::Exception& e) {
+          ESP_LOGE(TAG, "Dispatch exception: %s", e.getDescription().cStr());
+          if (!pending->isChunked) {
+            pending->statusCode = 500;
+            pending->statusLine = kj::str("500 Internal Server Error");
+            auto msg = kj::str("Internal error: ", e.getDescription());
+            pending->respBody.clear();
+            pending->respBody.addAll(msg.asBytes());
+          }
+        }
+        if (!headersAlreadySignaled && !pending->isChunked) {
+          xSemaphoreGive(pending->headersSem);
+        }
+        xSemaphoreGive(pending->workerDoneSem);
       }
     } catch (kj::Exception& e) {
       ESP_LOGE(TAG, "Worker initialization failed: %s", e.getDescription().cStr());
       workerReady = false;
       xSemaphoreGive(readySem);
     }
+  }
+
+  void handleReload(kj::Maybe<ActiveWorker>& active,
+      PendingReloadRequest& reload,
+      kj::Timer& timer,
+      const kj::HttpHeaderTable& headerTable) {
+    bool canSideBySide = (config.jsMemoryLimitBytes >= 1024 * 1024);
+
+    if (canSideBySide) {
+      // PSRAM build: build & validate the new isolate side-by-side so errors never disrupt traffic.
+      try {
+        auto next = buildWorker(reload.newCode, timer, headerTable);
+        // Destroy old worker before moving new one in to minimize peak fragmentation.
+        active = kj::none;
+        active = kj::mv(next);
+      } catch (kj::Exception& e) {
+        reload.result = ESP_ERR_INVALID_ARG;
+        reload.error = kj::str(e.getDescription());
+        ESP_LOGW(TAG, "Worker reload rejected: %s", reload.error.cStr());
+        return;
+      }
+    } else {
+      // Constrained RAM build (C3/C6 without PSRAM): syntax-check first before tearing down old isolate.
+      try {
+        auto& cur = KJ_ASSERT_NONNULL(active);
+        workerd::Worker::Lock lock(*cur.isolate);
+        lock.getJsgLock().compileModuleSyntaxCheck(reload.newCode, workerName);
+      } catch (kj::Exception& e) {
+        reload.result = ESP_ERR_INVALID_ARG;
+        reload.error = kj::str(e.getDescription());
+        ESP_LOGW(TAG, "Worker syntax check failed: %s", reload.error.cStr());
+        return;
+      }
+
+      kj::String prevCode;
+      xSemaphoreTake(stateMutex, portMAX_DELAY);
+      prevCode = kj::str(workerCode);
+      xSemaphoreGive(stateMutex);
+
+      active = kj::none;
+      try {
+        active = buildWorker(reload.newCode, timer, headerTable);
+      } catch (kj::Exception& e) {
+        reload.result = ESP_ERR_INVALID_ARG;
+        reload.error = kj::str(e.getDescription());
+        ESP_LOGW(TAG, "Worker reload eval failed (rolling back): %s", reload.error.cStr());
+        try {
+          active = buildWorker(prevCode, timer, headerTable);
+        } catch (kj::Exception& rbErr) {
+          ESP_LOGE(TAG, "Worker rollback failed: %s", rbErr.getDescription().cStr());
+        }
+        return;
+      }
+    }
+
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    workerCode = kj::str(reload.newCode);
+    sourceLabel = kj::str(reload.sourceLabel);
+    reloadCount++;
+    bootFallback = false;
+    xSemaphoreGive(stateMutex);
+
+    reload.result = ESP_OK;
+    ESP_LOGI(TAG,
+        "Hot-reloaded Worker (%u bytes, source=%s, reload #%lu, free internal: %lu, PSRAM: %lu)",
+        (unsigned)reload.newCode.size(),
+        reload.sourceLabel.cStr(),
+        (unsigned long)reloadCount,
+        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   }
 
   static esp_err_t wildcardHandler(httpd_req_t* req) {
@@ -380,8 +495,8 @@ struct EspHttpServer::Impl {
       return ESP_FAIL;
     }
 
-    PendingHttpRequest* ptr = &pending;
-    if (xQueueSend(self->reqQueue, &ptr, pdMS_TO_TICKS(5000)) != pdTRUE) {
+    WorkerQueueItem item{WorkerQueueItem::Kind::HTTP_REQUEST, &pending};
+    if (xQueueSend(self->reqQueue, &item, pdMS_TO_TICKS(5000)) != pdTRUE) {
       vSemaphoreDelete(pending.headersSem);
       vSemaphoreDelete(pending.workerDoneSem);
       vQueueDelete(pending.chunkQueue);
@@ -447,6 +562,9 @@ EspHttpServer::EspHttpServer(EspHttpServerConfig config) {
   impl->config = config;
   impl->workerCode = kj::str(config.workerModuleCode);
   impl->workerName = kj::str(config.workerModuleName);
+  impl->sourceLabel = kj::str(config.initialSourceLabel);
+  impl->bootFallback = config.bootFallback;
+  impl->stateMutex = xSemaphoreCreateMutex();
   KJ_IF_SOME(e, config.envJson) {
     impl->envJson = kj::str(e);
   }
@@ -454,14 +572,19 @@ EspHttpServer::EspHttpServer(EspHttpServerConfig config) {
 
 EspHttpServer::~EspHttpServer() noexcept {
   stop();
-  delete impl;
-  impl = nullptr;
+  if (impl != nullptr) {
+    if (impl->stateMutex != nullptr) vSemaphoreDelete(impl->stateMutex);
+    if (impl->readySem != nullptr) vSemaphoreDelete(impl->readySem);
+    if (impl->reqQueue != nullptr) vQueueDelete(impl->reqQueue);
+    delete impl;
+    impl = nullptr;
+  }
 }
 
 esp_err_t EspHttpServer::start() {
-  impl->reqQueue = xQueueCreate(4, sizeof(PendingHttpRequest*));
+  impl->reqQueue = xQueueCreate(8, sizeof(WorkerQueueItem));
   impl->readySem = xSemaphoreCreateBinary();
-  if (impl->reqQueue == nullptr || impl->readySem == nullptr) {
+  if (impl->reqQueue == nullptr || impl->readySem == nullptr || impl->stateMutex == nullptr) {
     return ESP_ERR_NO_MEM;
   }
 
@@ -520,9 +643,73 @@ void EspHttpServer::stop() {
     impl->server = nullptr;
   }
   if (impl->reqQueue != nullptr) {
-    PendingHttpRequest* sentinel = nullptr;
+    WorkerQueueItem sentinel{WorkerQueueItem::Kind::STOP, nullptr};
     xQueueSend(impl->reqQueue, &sentinel, pdMS_TO_TICKS(100));
   }
+}
+
+esp_err_t EspHttpServer::reloadWorker(
+    kj::StringPtr newCode, kj::StringPtr sourceLabel, kj::String& errorOut) {
+  if (impl == nullptr || impl->stopping || !impl->workerReady || impl->reqQueue == nullptr) {
+    errorOut = kj::str("Worker server is not running");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  PendingReloadRequest reload;
+  reload.newCode = newCode;
+  reload.sourceLabel = sourceLabel;
+  reload.doneSem = xSemaphoreCreateBinary();
+  if (reload.doneSem == nullptr) {
+    errorOut = kj::str("Out of memory");
+    return ESP_ERR_NO_MEM;
+  }
+
+  WorkerQueueItem item{WorkerQueueItem::Kind::RELOAD, &reload};
+  if (xQueueSend(impl->reqQueue, &item, pdMS_TO_TICKS(10000)) != pdTRUE) {
+    vSemaphoreDelete(reload.doneSem);
+    errorOut = kj::str("Timed out waiting for Worker queue");
+    return ESP_ERR_TIMEOUT;
+  }
+
+  xSemaphoreTake(reload.doneSem, portMAX_DELAY);
+  vSemaphoreDelete(reload.doneSem);
+
+  if (reload.result != ESP_OK) {
+    errorOut = kj::mv(reload.error);
+  }
+  return reload.result;
+}
+
+kj::String EspHttpServer::getWorkerCode() const {
+  if (impl == nullptr) return kj::str();
+  xSemaphoreTake(impl->stateMutex, portMAX_DELAY);
+  auto copy = kj::str(impl->workerCode);
+  xSemaphoreGive(impl->stateMutex);
+  return copy;
+}
+
+EspWorkerStatus EspHttpServer::getStatus() const {
+  EspWorkerStatus status;
+  if (impl == nullptr) return status;
+  xSemaphoreTake(impl->stateMutex, portMAX_DELAY);
+  status.running = impl->workerReady && !impl->stopping;
+  status.source = kj::str(impl->sourceLabel);
+  status.moduleName = kj::str(impl->workerName);
+  status.codeBytes = impl->workerCode.size();
+  status.reloadCount = impl->reloadCount;
+  status.bootFallback = impl->bootFallback;
+  if (impl->startedAtUs > 0) {
+    int64_t nowUs = esp_timer_get_time();
+    status.uptimeMs = nowUs > impl->startedAtUs
+        ? static_cast<uint64_t>((nowUs - impl->startedAtUs) / 1000)
+        : 0;
+  }
+  xSemaphoreGive(impl->stateMutex);
+  return status;
+}
+
+uint16_t EspHttpServer::getPort() const {
+  return impl != nullptr ? impl->config.port : 80;
 }
 
 }  // namespace workerd::esp32

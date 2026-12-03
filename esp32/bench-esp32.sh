@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Load-tests the Worker running on an ESP32 with oha.
 #
-# Join the board's Wi-Fi network ("workerd-esp32" by default) before running.
+# Join the board's Wi-Fi network (SoftAP mode: "espworkerd-<series>-<id>" by default) before running.
 # Keep concurrency at 4 or below: esp_http_server accepts at most 7 open
 # connections and requests run one at a time on a single Worker task.
 #

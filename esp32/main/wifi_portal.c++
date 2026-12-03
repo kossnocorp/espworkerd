@@ -6,6 +6,8 @@
 
 #if defined(CONFIG_WORKERD_NET_WIFI_PORTAL)
 
+#include "board_id.h"
+
 #include <cJSON.h>
 #include <driver/gpio.h>
 #include <esp_event.h>
@@ -29,7 +31,7 @@ namespace workerd::esp32 {
 
 namespace {
 
-const char* TAG = "workerd-portal";
+const char* TAG = "espworkerd-portal";
 
 constexpr EventBits_t kStaGotIpBit = BIT0;
 constexpr EventBits_t kStaFailedBit = BIT1;
@@ -49,7 +51,7 @@ constexpr const char kPortalHtml[] = R"HTML(<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>workerd ESP32 Wi-Fi Setup</title>
+<title>espworkerd Wi-Fi Setup</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;padding:20px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e2e8f0}
@@ -77,7 +79,7 @@ a{color:#fdba74}
 </head>
 <body>
 <div class="card">
-  <h1>workerd on ESP32</h1>
+  <h1>espworkerd</h1>
   <p class="sub">Select a 2.4 GHz Wi-Fi network to connect your Worker.</p>
   <div id="nets" class="nets"><div class="net">Scanning networks...</div></div>
   <label for="ssid">Network Name (SSID)</label>
@@ -481,11 +483,7 @@ void startResetButtonMonitor() {
 }
 
 void runCaptivePortal() {
-  uint8_t mac[6] = {};
-  esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
-  char apSsid[33] = {};
-  std::snprintf(apSsid, sizeof(apSsid), "%s%02X%02X",
-      CONFIG_WORKERD_PORTAL_AP_PREFIX, mac[4], mac[5]);
+  const char* apSsid = setupSsid();
 
   wifi_config_t apCfg = {};
   std::strncpy(reinterpret_cast<char*>(apCfg.ap.ssid), apSsid, sizeof(apCfg.ap.ssid) - 1);
@@ -567,8 +565,9 @@ WifiPortalResult connectWifiWithCaptivePortal() {
   configureResetButton();
   bool forceReset = isResetButtonHeldAtBoot();
 
-  esp_netif_create_default_wifi_sta();
+  esp_netif_t* staNetif = esp_netif_create_default_wifi_sta();
   esp_netif_create_default_wifi_ap();
+  esp_netif_set_hostname(staNetif, boardId());
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&cfg));

@@ -4,25 +4,18 @@ menu "Workerd ESP32 Configuration"
         prompt "Network Interface"
         default WORKERD_NET_WIFI_PORTAL
         help
-            Select how workerd-esp32 connects to the network.
+            Select how espworkerd connects to the network.
 
         config WORKERD_NET_WIFI_PORTAL
             bool "Wi-Fi Captive Portal (browser setup + NVS persistence)"
         config WORKERD_NET_WIFI_AP
-            bool "Wi-Fi SoftAP (standalone hotspot: workerd-esp32)"
+            bool "Wi-Fi SoftAP (standalone hotspot: espworkerd-<series>-<id>)"
         config WORKERD_NET_WIFI_STA
             bool "Wi-Fi Station (compile-time SSID/password)"
         config WORKERD_NET_OPENETH
             bool "QEMU OpenEth Ethernet (for QEMU emulation)"
             depends on ETH_USE_OPENETH
     endchoice
-
-    config WORKERD_PORTAL_AP_PREFIX
-        string "Setup Portal SoftAP SSID Prefix"
-        default "workerd-setup-"
-        depends on WORKERD_NET_WIFI_PORTAL
-        help
-            Prefix for the temporary Captive Portal hotspot SSID (suffixed with last 4 MAC hex digits).
 
     config WORKERD_PORTAL_AP_PASSWORD
         string "Setup Portal SoftAP Password"
@@ -50,10 +43,11 @@ menu "Workerd ESP32 Configuration"
 
     config WORKERD_WIFI_SSID
         string "Wi-Fi SSID"
-        default "workerd-esp32"
+        default ""
         depends on WORKERD_NET_WIFI_AP || WORKERD_NET_WIFI_STA
         help
-            SSID for SoftAP or Station mode.
+            SSID for SoftAP or Station mode. In SoftAP mode, leave empty to use the
+            board id (espworkerd-<series>-<id>, e.g. espworkerd-s3-cf94).
 
     config WORKERD_WIFI_PASSWORD
         string "Wi-Fi Password"
@@ -67,5 +61,33 @@ menu "Workerd ESP32 Configuration"
         default 80
         help
             Port on which esp_http_server listens and dispatches to workerd.
+
+    config WORKERD_ADMIN_ENABLE
+        bool "Enable Dynamic Worker Upload Admin Server & Web IDE"
+        default y
+        help
+            Runs a dedicated Admin HTTP server (default port 8787) with a browser Web IDE
+            and REST API (PUT/GET/DELETE /worker) for hot-reloading worker.js into SPIFFS.
+
+    config WORKERD_ADMIN_PORT
+        int "Admin Server Port"
+        default 8787
+        depends on WORKERD_ADMIN_ENABLE
+        help
+            Dedicated port for the Admin REST API and embedded Web IDE (leaves port 80 100% owned by your Worker).
+
+    config WORKERD_MAX_WORKER_BYTES
+        int "Maximum Uploadable worker.js Size (bytes)"
+        default 131072
+        range 4096 524288
+        help
+            Maximum byte size accepted for uploaded worker.js scripts (default 128 KB).
+
+    config WORKERD_JS_CPU_LIMIT_MS
+        int "Per-Turn JS CPU Interrupt Limit (ms)"
+        default 5000
+        range 100 60000
+        help
+            Maximum continuous synchronous JS execution time before QuickJS interrupts runaway loops.
 
 endmenu

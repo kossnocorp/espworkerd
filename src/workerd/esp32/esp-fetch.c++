@@ -186,7 +186,7 @@ class EspHttpClientTransport final: public FetchTransport {
     cfg.event_handler = &EspHttpClientTransport::onEvent;
     cfg.user_data = this;
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.user_agent = "workerd-esp32/0.1";
+    cfg.user_agent = "espworkerd/0.1";
 #if CONFIG_MBEDTLS_DYNAMIC_BUFFER
     cfg.tls_dyn_buf_strategy = HTTP_TLS_DYN_BUF_RX_STATIC;
 #endif

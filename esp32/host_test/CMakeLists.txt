@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(workerd_esp32_host LANGUAGES C CXX)
+project(espworkerd_host LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -157,3 +157,8 @@ add_executable(checkpoint_m3_1
     checkpoint_m3_1.c++
 )
 target_link_libraries(checkpoint_m3_1 PRIVATE workerd_core pthread m)
+
+add_executable(checkpoint_m4
+    checkpoint_m4.c++
+)
+target_link_libraries(checkpoint_m4 PRIVATE workerd_core pthread m)

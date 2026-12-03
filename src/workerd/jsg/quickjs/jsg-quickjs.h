@@ -1244,7 +1244,27 @@ class IsolateBase {
   void setKjVoidPromiseBridge(KjVoidPromiseBridge fn) { kjVoidPromiseBridge = fn; }
   KjVoidPromiseBridge getKjVoidPromiseBridge() const { return kjVoidPromiseBridge; }
 
+  // Monotonic CPU execution deadline via QuickJS JS_SetInterruptHandler.
+  // Passing 0 disables the deadline.
+  void setExecutionDeadlineMs(uint64_t timeoutMs);
+  void clearExecutionDeadline();
+  bool wasInterrupted() const { return executionInterrupted; }
+
+  class ExecutionDeadlineScope final {
+   public:
+    ExecutionDeadlineScope(IsolateBase& isolate, uint64_t timeoutMs);
+    ~ExecutionDeadlineScope() noexcept;
+    KJ_DISALLOW_COPY_AND_MOVE(ExecutionDeadlineScope);
+
+   private:
+    IsolateBase& isolate;
+    uint64_t prevDeadlineUs = 0;
+  };
+
  protected:
+  static int quickJsInterruptHandler(JSContext* ctx, void* opaque);
+  static uint64_t monotonicNowUs();
+
   JSRuntime* rt = nullptr;
   JSContext* defaultCtx = nullptr;
   JSClassID nativeClosureClassId = 0;
@@ -1254,6 +1274,8 @@ class IsolateBase {
   const void* featureFlagsPtr = nullptr;
   void* embedderOwner = nullptr;
   KjVoidPromiseBridge kjVoidPromiseBridge = nullptr;
+  uint64_t executionDeadlineUs = 0;
+  bool executionInterrupted = false;
 };
 
 template <typename GlobalScope>
@@ -1388,6 +1410,9 @@ class Lock {
 
   // Compile and evaluate an ES module, returning its module namespace object.
   JsObject evalModule(kj::StringPtr code, kj::StringPtr filename);
+
+  // Compile an ES module without evaluating it (syntax validation only).
+  void compileModuleSyntaxCheck(kj::StringPtr code, kj::StringPtr filename);
 
   // Evaluate a classic script, returning its result.
   JsValue evalScript(kj::StringPtr code, kj::StringPtr filename);

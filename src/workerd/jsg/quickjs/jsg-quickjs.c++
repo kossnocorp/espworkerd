@@ -7,7 +7,10 @@
 #ifdef ESP_PLATFORM
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <sdkconfig.h>
+#else
+#include <chrono>
 #endif
 
 #include <cstdio>
@@ -616,6 +619,58 @@ IsolateBase::IsolateBase(size_t memoryLimitBytes, size_t maxStackBytes) {
   closureDef.finalizer = nativeClosureFinalizer;
   KJ_ASSERT(JS_NewClass(rt, nativeClosureClassId, &closureDef) == 0,
       "Failed to register JsgNativeClosure class");
+
+  JS_SetInterruptHandler(rt, &IsolateBase::quickJsInterruptHandler, this);
+}
+
+uint64_t IsolateBase::monotonicNowUs() {
+#ifdef ESP_PLATFORM
+  return static_cast<uint64_t>(esp_timer_get_time());
+#else
+  auto now = std::chrono::steady_clock::now().time_since_epoch();
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+#endif
+}
+
+int IsolateBase::quickJsInterruptHandler(JSContext*, void* opaque) {
+  auto* self = static_cast<IsolateBase*>(opaque);
+  if (self->executionDeadlineUs != 0 && monotonicNowUs() >= self->executionDeadlineUs) {
+    self->executionInterrupted = true;
+    return 1;
+  }
+  return 0;
+}
+
+void IsolateBase::setExecutionDeadlineMs(uint64_t timeoutMs) {
+  executionInterrupted = false;
+  if (timeoutMs == 0) {
+    executionDeadlineUs = 0;
+  } else {
+    executionDeadlineUs = monotonicNowUs() + timeoutMs * 1000ULL;
+  }
+}
+
+void IsolateBase::clearExecutionDeadline() {
+  executionDeadlineUs = 0;
+}
+
+IsolateBase::ExecutionDeadlineScope::ExecutionDeadlineScope(
+    IsolateBase& isolate, uint64_t timeoutMs)
+    : isolate(isolate),
+      prevDeadlineUs(isolate.executionDeadlineUs) {
+  if (timeoutMs > 0) {
+    uint64_t newDeadline = IsolateBase::monotonicNowUs() + timeoutMs * 1000ULL;
+    // If an outer deadline is already stricter, keep the tighter deadline.
+    if (prevDeadlineUs == 0 || newDeadline < prevDeadlineUs) {
+      isolate.executionDeadlineUs = newDeadline;
+    }
+    isolate.executionInterrupted = false;
+  }
+}
+
+IsolateBase::ExecutionDeadlineScope::~ExecutionDeadlineScope() noexcept {
+  isolate.executionDeadlineUs = prevDeadlineUs;
 }
 
 IsolateBase::~IsolateBase() noexcept(false) {
@@ -875,6 +930,16 @@ JsObject Lock::evalModule(kj::StringPtr code, kj::StringPtr filename) {
     throw quickJsExceptionToKj(ctx);
   }
   return JsObject(ctx, ns, true);
+}
+
+void Lock::compileModuleSyntaxCheck(kj::StringPtr code, kj::StringPtr filename) {
+  auto filenameZ = kj::str(filename);
+  JSValue funcVal = JS_Eval(ctx, code.begin(), code.size(), filenameZ.cStr(),
+      JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+  if (JS_IsException(funcVal)) {
+    throw quickJsExceptionToKj(ctx);
+  }
+  JS_FreeValue(ctx, funcVal);
 }
 
 JsValue Lock::evalScript(kj::StringPtr code, kj::StringPtr filename) {

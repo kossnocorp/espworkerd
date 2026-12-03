@@ -14,7 +14,7 @@ struct WifiPortalResult {
 };
 
 // Connects to saved Wi-Fi credentials in NVS (STA mode), or launches a browser-based
-// Captive Portal (`workerd-setup-XXXX` on 192.168.4.1 with DNS hijack) if unprovisioned,
+// Captive Portal (`espworkerd-<series>-setup-<id>` on 192.168.4.1 with DNS hijack) if unprovisioned,
 // if saved Wi-Fi is unreachable, or if the hardware BOOT button is held at startup.
 //
 // Once STA connects and gets a DHCP IP, shuts down the portal's DNS server, temporary

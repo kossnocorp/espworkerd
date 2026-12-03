@@ -61,9 +61,17 @@ class Worker final: public kj::AtomicRefcounted {
 
     explicit Isolate(
         size_t memoryLimitBytes = 256 * 1024,
-        size_t maxStackBytes = 16 * 1024);
+        size_t maxStackBytes = 16 * 1024,
+        uint64_t cpuLimitMs = 5000);
     ~Isolate() noexcept(false);
     KJ_DISALLOW_COPY_AND_MOVE(Isolate);
+
+    uint64_t getCpuLimitMs() const {
+      return cpuLimitMs;
+    }
+    void setCpuLimitMs(uint64_t ms) const {
+      cpuLimitMs = ms;
+    }
 
     static const Isolate& from(jsg::Lock& js) {
       auto* owner = static_cast<const Isolate*>(js.getIsolate().getEmbedderOwner());
@@ -99,6 +107,7 @@ class Worker final: public kj::AtomicRefcounted {
     kj::Own<esp32::PerIsolateStreamsState> streamsState;
     LimitEnforcer limitEnforcer;
     mutable TimeoutId::Generator timeoutIdGenerator;
+    mutable uint64_t cpuLimitMs = 5000;
   };
 
   // Compiled & evaluated ES module Worker script bound to a Worker::Isolate.

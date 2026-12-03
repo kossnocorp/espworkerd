@@ -180,6 +180,8 @@ class EspWorkerEntrypoint final: public WorkerInterface {
           auto ioCtx = kj::heap<IoContext>(flags, timer,
               IoContext::LockRunner([isolate = kj::atomicAddRef(worker->getIsolate())](
                   kj::Function<void(jsg::Lock&)> fn) {
+                jsg::IsolateBase::ExecutionDeadlineScope deadline(
+                    isolate->getJsgIsolate(), isolate->getCpuLimitMs());
                 Worker::Lock lock(*isolate);
                 auto& js = lock.getJsgLock();
                 fn(js);
@@ -208,6 +210,8 @@ class EspWorkerEntrypoint final: public WorkerInterface {
           kj::Promise<jsg::Ref<api::Response>> respPromise = nullptr;
           try {
             IoContext::Scope ioScope(*ioCtxPtr);
+            jsg::IsolateBase::ExecutionDeadlineScope deadline(
+                worker->getIsolate().getJsgIsolate(), worker->getIsolate().getCpuLimitMs());
             Worker::Lock lock(worker->getIsolate());
             jsg::Lock& js = lock.getJsgLock();
 
@@ -278,6 +282,8 @@ class EspWorkerEntrypoint final: public WorkerInterface {
                 kj::Promise<void> sendPromise = nullptr;
                 {
                   IoContext::Scope ioScope(*ioCtxPtr);
+                  jsg::IsolateBase::ExecutionDeadlineScope deadline(
+                      worker->getIsolate().getJsgIsolate(), worker->getIsolate().getCpuLimitMs());
                   Worker::Lock lock(worker->getIsolate());
                   auto& js = lock.getJsgLock();
                   js.drainMicrotasks();
@@ -327,7 +333,9 @@ kj::Maybe<const Worker::Api&> Worker::Api::tryCurrent() {
 // Worker::Isolate
 // -----------------------------------------------------------------------------
 
-Worker::Isolate::Isolate(size_t memoryLimitBytes, size_t maxStackBytes) {
+Worker::Isolate::Isolate(
+    size_t memoryLimitBytes, size_t maxStackBytes, uint64_t cpuLimitMs)
+    : cpuLimitMs(cpuLimitMs) {
   auto flagsBuilder = flagsMessage.initRoot<CompatibilityFlags>();
   flagsBuilder.setHttpHeadersGetSetCookie(true);
   flagsBuilder.setJsgPropertyOnPrototypeTemplate(true);
@@ -391,9 +399,18 @@ Worker::Isolate::~Isolate() noexcept(false) = default;
 Worker::Script::Script(
     kj::Own<const Isolate> isolate, kj::StringPtr esModuleCode, kj::StringPtr moduleName)
     : isolate(kj::mv(isolate)) {
+  jsg::IsolateBase::ExecutionDeadlineScope deadline(
+      this->isolate->getJsgIsolate(), this->isolate->getCpuLimitMs());
   Lock lock(*this->isolate);
   auto& js = lock.getJsgLock();
   auto ns = js.evalModule(esModuleCode, moduleName);
+  auto defExport = ns.get(js, "default"_kj);
+  KJ_REQUIRE(defExport.isObject(),
+      "Worker ES module must export a default object (e.g. export default { async fetch(req) {} })");
+  jsg::JsObject defObj(defExport.rawCtx(), defExport.raw(), false);
+  auto fetchVal = defObj.get(js, "fetch"_kj);
+  KJ_REQUIRE(fetchVal.isFunction(),
+      "Worker default export must define a fetch(request, env, ctx) method");
   moduleNamespace = jsg::Value(js.getContext(), ns.raw(), false);
 }
 

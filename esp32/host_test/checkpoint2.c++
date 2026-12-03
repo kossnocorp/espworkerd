@@ -135,7 +135,7 @@ int main() {
         return new Response("Hello, cruel world!", {
           status: 200,
           headers: {
-            "X-Powered-By": "workerd-esp32",
+            "X-Powered-By": "espworkerd",
             "X-Greeting": env.GREETING || "default",
           },
         });

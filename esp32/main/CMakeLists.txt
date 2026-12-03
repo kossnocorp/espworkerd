@@ -1,7 +1,10 @@
 idf_component_register(
     SRCS
         "main.c++"
+        "board_id.c++"
         "wifi_portal.c++"
+        "worker_store.c++"
+        "admin_server.c++"
     REQUIRES
         workerd
         esp_eth
@@ -12,6 +15,7 @@ idf_component_register(
         esp_driver_gpio
         json
         nvs_flash
+        spiffs
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE

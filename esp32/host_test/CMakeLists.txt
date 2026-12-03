@@ -10,6 +10,13 @@ set(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 set(WORKERD_SRC "${REPO_ROOT}/src")
 set(CAPNP_DIR "${CMAKE_CURRENT_LIST_DIR}/../third_party/capnp-cpp/src")
 set(QJS_DIR "${CMAKE_CURRENT_LIST_DIR}/../third_party/quickjs-ng")
+set(ADA_DIR "${CMAKE_CURRENT_LIST_DIR}/../third_party/ada-url")
+
+# ada-url WHATWG URL parser (single-header release)
+add_library(ada_url STATIC
+    "${ADA_DIR}/ada.cpp"
+)
+target_include_directories(ada_url PUBLIC "${ADA_DIR}")
 
 # QuickJS-NG static library (identical 4 C files as ESP32 component)
 add_library(quickjs_ng STATIC
@@ -104,8 +111,14 @@ add_library(workerd_core STATIC
     "${GEN_DIR}/workerd/io/compatibility-date.capnp.c++"
     "${GEN_DIR}/workerd/io/outcome.capnp.c++"
     "${WORKERD_SRC}/workerd/util/strings.c++"
+    "${WORKERD_SRC}/workerd/jsg/url.c++"
+    "${WORKERD_SRC}/workerd/api/blob.c++"
+    "${WORKERD_SRC}/workerd/api/encoding.c++"
     "${WORKERD_SRC}/workerd/api/headers.c++"
+    "${WORKERD_SRC}/workerd/api/url-standard.c++"
     "${WORKERD_SRC}/workerd/io/features.c++"
+    "${WORKERD_SRC}/workerd/io/io-timers.c++"
+    "${WORKERD_SRC}/workerd/io/io-util.c++"
     "${WORKERD_SRC}/workerd/esp32/esp-event-port.c++"
     "${WORKERD_SRC}/workerd/esp32/esp-io-context.c++"
     "${WORKERD_SRC}/workerd/esp32/esp-http.c++"
@@ -113,9 +126,14 @@ add_library(workerd_core STATIC
 )
 target_include_directories(workerd_core PUBLIC "${WORKERD_SRC}" "${GEN_DIR}")
 target_compile_definitions(workerd_core PUBLIC WORKERD_ESP32=1 WORKERD_JS_QUICKJS=1 CAPNP_LITE=1)
-target_link_libraries(workerd_core PUBLIC workerd_jsg_quickjs)
+target_link_libraries(workerd_core PUBLIC workerd_jsg_quickjs ada_url)
 
 add_executable(checkpoint2
     checkpoint2.c++
 )
 target_link_libraries(checkpoint2 PRIVATE workerd_core pthread m)
+
+add_executable(checkpoint_m2_1
+    checkpoint_m2_1.c++
+)
+target_link_libraries(checkpoint_m2_1 PRIVATE workerd_core pthread m)

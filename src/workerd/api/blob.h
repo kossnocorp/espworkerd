@@ -4,12 +4,18 @@
 
 #pragma once
 
+#include <workerd/util/features-config.h>
+
+#if WORKERD_ENABLE_STREAMS
 #include <workerd/api/js-readable-stream.h>
+#endif
 #include <workerd/io/compatibility-date.capnp.h>
+#if WORKERD_ENABLE_SERIALIZATION
 #include <workerd/io/worker-interface.capnp.h>
+#include <workerd/jsg/ser.h>
+#endif
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/sandbox.h>
-#include <workerd/jsg/ser.h>
 
 namespace workerd::api {
 
@@ -64,7 +70,9 @@ class Blob: public jsg::Object {
   jsg::Promise<jsg::JsRef<jsg::JsArrayBuffer>> arrayBuffer(jsg::Lock& js);
   jsg::Promise<jsg::JsRef<jsg::JsUint8Array>> bytes(jsg::Lock& js);
   jsg::Promise<jsg::JsRef<jsg::JsString>> text(jsg::Lock& js);
+#if WORKERD_ENABLE_STREAMS
   JsReadableStream stream(jsg::Lock& js);
+#endif
 
   JSG_RESOURCE_TYPE(Blob, CompatibilityFlags::Reader flags) {
     if (flags.getJsgPropertyOnPrototypeTemplate()) {
@@ -79,7 +87,9 @@ class Blob: public jsg::Object {
     JSG_METHOD(arrayBuffer);
     JSG_METHOD(bytes);
     JSG_METHOD(text);
+#if WORKERD_ENABLE_STREAMS
     JSG_METHOD(stream);
+#endif
 
     JSG_TS_OVERRIDE({
       bytes(): Promise<Uint8Array>;
@@ -87,11 +97,13 @@ class Blob: public jsg::Object {
     });
   }
 
+#if WORKERD_ENABLE_SERIALIZATION
   // Serialized as MIME type + raw bytes.
   void serialize(jsg::Lock& js, jsg::Serializer& serializer);
   static jsg::Ref<Blob> deserialize(
       jsg::Lock& js, rpc::SerializationTag tag, jsg::Deserializer& deserializer);
   JSG_SERIALIZABLE(rpc::SerializationTag::BLOB);
+#endif
 
   void visitForMemoryInfo(jsg::MemoryTracker& tracker) const {
     KJ_SWITCH_ONEOF(ownData) {

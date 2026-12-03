@@ -8,11 +8,17 @@ idf_component_register(
         "${GEN_DIR}/workerd/io/outcome.capnp.c++"
         # Real workerd JSG + QuickJS-NG backend
         "${WORKERD_SRC}/workerd/jsg/exception.c++"
+        "${WORKERD_SRC}/workerd/jsg/url.c++"
         "${WORKERD_SRC}/workerd/jsg/quickjs/jsg-quickjs.c++"
         # Real workerd util, api, io
         "${WORKERD_SRC}/workerd/util/strings.c++"
+        "${WORKERD_SRC}/workerd/api/blob.c++"
+        "${WORKERD_SRC}/workerd/api/encoding.c++"
         "${WORKERD_SRC}/workerd/api/headers.c++"
+        "${WORKERD_SRC}/workerd/api/url-standard.c++"
         "${WORKERD_SRC}/workerd/io/features.c++"
+        "${WORKERD_SRC}/workerd/io/io-timers.c++"
+        "${WORKERD_SRC}/workerd/io/io-util.c++"
         # ESP32 platform & slim runtime adapters
         "${WORKERD_SRC}/workerd/esp32/esp-event-port.c++"
         "${WORKERD_SRC}/workerd/esp32/esp-io-context.c++"
@@ -25,6 +31,7 @@ idf_component_register(
     REQUIRES
         capnp_kj
         quickjs_ng
+        ada_url
         esp_timer
         esp_http_server
         freertos

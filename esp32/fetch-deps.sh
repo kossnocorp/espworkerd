@@ -6,6 +6,7 @@ THIRD_PARTY="${SCRIPT_DIR}/third_party"
 
 CAPNP_COMMIT="c5f033db867be7849654b1171c625dc84937377a"
 QUICKJS_TAG="v0.18.0"
+ADA_TAG="v4.0.0"
 
 mkdir -p "${THIRD_PARTY}"
 
@@ -25,6 +26,16 @@ if [ ! -d "${THIRD_PARTY}/quickjs-ng" ] || [ ! -f "${THIRD_PARTY}/quickjs-ng/qui
   mkdir -p "${THIRD_PARTY}/quickjs-ng"
   curl -fsSL "https://github.com/quickjs-ng/quickjs/archive/refs/tags/${QUICKJS_TAG}.tar.gz" \
     | tar -xz --strip-components=1 -C "${THIRD_PARTY}/quickjs-ng"
+fi
+
+if [ ! -d "${THIRD_PARTY}/ada-url" ] || [ ! -f "${THIRD_PARTY}/ada-url/ada.cpp" ]; then
+  echo "Fetching ada-url (${ADA_TAG} singleheader)..."
+  mkdir -p "${THIRD_PARTY}/ada-url"
+  ADA_ZIP="${THIRD_PARTY}/ada-singleheader.zip"
+  curl -fsSL "https://github.com/ada-url/ada/releases/download/${ADA_TAG}/singleheader.zip" \
+    -o "${ADA_ZIP}"
+  unzip -oq "${ADA_ZIP}" -d "${THIRD_PARTY}/ada-url"
+  rm -f "${ADA_ZIP}"
 fi
 
 # Build host capnp/capnpc-c++ if missing and generate workerd .capnp C++ headers.

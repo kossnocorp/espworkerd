@@ -4,6 +4,39 @@
 
 #pragma once
 
+#include <workerd/util/features-config.h>
+
+#if defined(WORKERD_JS_QUICKJS) && WORKERD_JS_QUICKJS
+#include <kj/common.h>
+
+#include <cstdint>
+
+namespace workerd::jsg {
+
+// Direct non-owning byte view for QuickJS builds (no V8 pointer cage).
+class SandboxedBytes {
+ public:
+  SandboxedBytes() = default;
+  SandboxedBytes(const void*, kj::ArrayPtr<const kj::byte> bytes)
+      : pointer(bytes.begin()),
+        length(static_cast<uint32_t>(bytes.size())) {}
+
+  kj::ArrayPtr<const kj::byte> get(const void*) const {
+    return kj::arrayPtr(pointer, length);
+  }
+
+  size_t size() const {
+    return length;
+  }
+
+ private:
+  const kj::byte* pointer = nullptr;
+  uint32_t length = 0;
+};
+
+}  // namespace workerd::jsg
+#else
+
 #include <v8config.h>
 
 #include <kj/common.h>
@@ -46,3 +79,4 @@ class SandboxedBytes {
 };
 
 }  // namespace workerd::jsg
+#endif

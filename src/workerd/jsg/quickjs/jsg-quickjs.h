@@ -16,6 +16,7 @@
 #include <workerd/util/strong-bool.h>
 
 #include <kj/array.h>
+#include <kj/async.h>
 #include <kj/common.h>
 #include <kj/debug.h>
 #include <kj/exception.h>
@@ -45,6 +46,11 @@
 using kj::byte;
 using kj::uint;
 
+// Forward declarations for compatibility with upstream v8::Value receiver helpers.
+namespace v8 {
+class Value;
+}
+
 namespace workerd::jsg {
 
 #define JSG_MAY_RUN_JS
@@ -64,7 +70,29 @@ class Deserializer;
 class JsValue;
 class JsObject;
 class JsString;
+class JsArrayBuffer;
+class JsUint8Array;
+class JsBufferSource;
 class Value;
+
+template <typename T>
+class JsRef;
+
+// No-op external memory adjustment tracker for QuickJS (no V8 external memory accounting).
+class ExternalMemoryAdjustment {
+ public:
+  void adjust(int64_t) {}
+};
+
+// WebIDL USVString wrapper (replaces unpaired UTF-16 surrogates with U+FFFD on conversion).
+class USVString: public kj::String {
+ public:
+  using kj::String::String;
+  USVString(kj::String&& s): kj::String(kj::mv(s)) {}
+  USVString(USVString&&) = default;
+  USVString& operator=(USVString&&) = default;
+  KJ_DISALLOW_COPY(USVString);
+};
 
 template <typename T>
 class Ref;
@@ -94,12 +122,29 @@ class JsExceptionThrown: public std::exception {
 // Converts a kj::Exception into a QuickJS exception on ctx and returns JS_EXCEPTION.
 JSValue kjExceptionToQuickJs(JSContext* ctx, kj::Exception&& e);
 
+// Converts a QuickJS exception value into a kj::Exception.
+kj::Exception quickJsValueToKjException(JSContext* ctx, JSValueConst exc);
+
 // Converts the current pending QuickJS exception on ctx into a kj::Exception.
 kj::Exception quickJsExceptionToKj(JSContext* ctx);
 
 // Throws a QuickJS TypeError / Error / RangeError / DOMException and throws JsExceptionThrown.
 [[noreturn]] void throwJsError(JSContext* ctx, kj::StringPtr message);
 [[noreturn]] void throwJsTypeError(JSContext* ctx, kj::StringPtr message);
+
+struct TypeErrorContext {
+  const std::type_info* type = nullptr;
+  const char* name = nullptr;
+  static TypeErrorContext setterArgument(const std::type_info& t, const char* name) {
+    return TypeErrorContext{&t, name};
+  }
+  static TypeErrorContext methodArgument(const std::type_info& t, const char* name, uint) {
+    return TypeErrorContext{&t, name};
+  }
+};
+
+[[noreturn]] void throwTypeError(
+    JSRuntime* rt, TypeErrorContext context, kj::StringPtr expectedType);
 
 // -----------------------------------------------------------------------------
 // No-op MemoryTracker & Serialization stubs (used by real workerd/api headers)
@@ -186,6 +231,14 @@ class GcVisitor {
   }
 
   template <typename T>
+  void visit(const JsRef<T>& ref);
+
+  template <typename... Ts>
+  void visit(const kj::OneOf<Ts...>& oneOf) {
+    visitOneOf<0>(oneOf);
+  }
+
+  template <typename T>
   void visit(const Promise<T>& p);
 
   template <typename Sig>
@@ -205,6 +258,20 @@ class GcVisitor {
   }
 
  private:
+  template <size_t I, typename... Ts>
+  void visitOneOf(const kj::OneOf<Ts...>& oneOf) {
+    if constexpr (I < sizeof...(Ts)) {
+      using Variant = std::tuple_element_t<I, std::tuple<Ts...>>;
+      if (oneOf.template is<Variant>()) {
+        if constexpr (requires(const Variant& v) { visit(v); }) {
+          visit(oneOf.template get<Variant>());
+        }
+      } else {
+        visitOneOf<I + 1>(oneOf);
+      }
+    }
+  }
+
   JSRuntime* rt;
   JS_MarkFunc* markFunc;
 };
@@ -455,9 +522,15 @@ class JsValue {
 class JsString: public JsValue {
  public:
   using JsValue::JsValue;
+
+  static JsString create(Lock& js, kj::ArrayPtr<const char> utf8);
+  static JsString createUtf16(Lock& js, kj::ArrayPtr<const uint16_t> utf16);
+
   kj::String toString(Lock& js) const {
     return JsValue::toString(js);
   }
+
+  JsRef<JsString> addRef(Lock& js) const;
 };
 
 class JsObject: public JsValue {
@@ -467,6 +540,67 @@ class JsObject: public JsValue {
   JsValue get(Lock& js, kj::StringPtr key) const;
   void set(Lock& js, kj::StringPtr key, const JsValue& value) const;
   bool has(Lock& js, kj::StringPtr key) const;
+  JsRef<JsObject> addRef(Lock& js) const;
+};
+
+class JsArrayBuffer: public JsValue {
+ public:
+  using JsValue::JsValue;
+
+  static JsArrayBuffer create(Lock& js, size_t byteLength);
+  static JsArrayBuffer create(Lock& js, kj::ArrayPtr<const kj::byte> bytes);
+
+  size_t size() const;
+  kj::ArrayPtr<kj::byte> asArrayPtr();
+  kj::ArrayPtr<const kj::byte> asArrayPtr() const;
+  bool isResizable() const;
+
+  JsRef<JsArrayBuffer> addRef(Lock& js) const;
+};
+
+class JsUint8Array: public JsValue {
+ public:
+  using JsValue::JsValue;
+
+  static JsUint8Array create(Lock& js, size_t byteLength);
+  static JsUint8Array create(Lock& js, kj::ArrayPtr<const kj::byte> bytes);
+
+  size_t size() const;
+
+  template <typename T = kj::byte>
+  kj::ArrayPtr<T> asArrayPtr() {
+    auto bytes = asBytePtr();
+    return kj::arrayPtr(reinterpret_cast<T*>(bytes.begin()), bytes.size() / sizeof(T));
+  }
+
+  template <typename T = kj::byte>
+  kj::ArrayPtr<const T> asArrayPtr() const {
+    auto bytes = asBytePtrConst();
+    return kj::arrayPtr(reinterpret_cast<const T*>(bytes.begin()), bytes.size() / sizeof(T));
+  }
+
+  JsUint8Array slice(Lock& js, size_t newLength) const;
+  bool isResizable() const;
+
+  JsRef<JsUint8Array> addRef(Lock& js) const;
+
+ private:
+  kj::ArrayPtr<kj::byte> asBytePtr();
+  kj::ArrayPtr<const kj::byte> asBytePtrConst() const;
+};
+
+class JsBufferSource: public JsValue {
+ public:
+  using JsValue::JsValue;
+  JsBufferSource(const JsUint8Array& arr): JsValue(arr.rawCtx(), arr.raw(), false) {}
+  JsBufferSource(const JsArrayBuffer& ab): JsValue(ab.rawCtx(), ab.raw(), false) {}
+
+  size_t size() const;
+  kj::ArrayPtr<kj::byte> asArrayPtr();
+  kj::ArrayPtr<const kj::byte> asArrayPtr() const;
+  bool isResizable() const;
+
+  JsRef<JsBufferSource> addRef(Lock& js) const;
 };
 
 // Heap-storable JS handle (upstream jsg::Value / V8Ref<v8::Value>).
@@ -536,6 +670,7 @@ class JsRef {
  public:
   JsRef() = default;
   JsRef(Value v): inner(kj::mv(v)) {}
+  JsRef(Lock& js, const T& handle);
   JsRef(JsRef&&) noexcept = default;
   JsRef& operator=(JsRef&&) noexcept = default;
   KJ_DISALLOW_COPY(JsRef);
@@ -547,6 +682,9 @@ class JsRef {
   JsRef addRef(Lock& js) const {
     return JsRef(inner.addRef(js));
   }
+  JSValue raw() const {
+    return inner.raw();
+  }
   void visitForGc(GcVisitor& visitor) const {
     visitor.visit(inner);
   }
@@ -554,6 +692,11 @@ class JsRef {
  private:
   Value inner;
 };
+
+template <typename T>
+inline void GcVisitor::visit(const JsRef<T>& ref) {
+  ref.visitForGc(*this);
+}
 
 // -----------------------------------------------------------------------------
 // Optional, LenientOptional, Dict, Sequence, Unimplemented, NonCoercible
@@ -744,6 +887,10 @@ class IsolateBase {
   Wrappable* tryGetWrappable(JSValueConst val) const;
   void registerGlobalClass(JSContext* ctx, std::type_index type, kj::StringPtr name);
 
+  // Creates a JS function backed by a C++ lambda; the lambda is freed when the JS function is GC'd.
+  JSValue makeNativeCallback(
+      JSContext* ctx, kj::Function<JSValue(Lock&, int, JSValueConst*)> fn);
+
   void drainMicrotasks();
 
   // Compatibility configuration hooks (matching upstream configureJsgIsolate)
@@ -764,13 +911,18 @@ class IsolateBase {
   void setContextFeatureFlagsPtr(const void* ptr) { featureFlagsPtr = ptr; }
   const void* getContextFeatureFlagsPtr() const { return featureFlagsPtr; }
 
+  void setEmbedderOwner(void* ptr) { embedderOwner = ptr; }
+  void* getEmbedderOwner() const { return embedderOwner; }
+
  protected:
   JSRuntime* rt = nullptr;
   JSContext* defaultCtx = nullptr;
+  JSClassID nativeClosureClassId = 0;
   kj::HashMap<size_t, kj::Own<RegisteredClass>> classes;
   kj::HashSet<JSClassID> wrappableClassIds;
   bool captureThrowsAsRejections = true;
   const void* featureFlagsPtr = nullptr;
+  void* embedderOwner = nullptr;
 };
 
 template <typename GlobalScope>
@@ -802,6 +954,9 @@ class Lock {
   ~Lock() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(Lock);
 
+  // Compatibility handle passed to helpers like jsg::SandboxedBytes(js.v8Isolate, ...).
+  JSRuntime* const v8Isolate;
+
   static Lock& from(JSContext* ctx);
 
   IsolateBase& getIsolate() const {
@@ -831,8 +986,20 @@ class Lock {
   JsValue num(double v) {
     return JsValue(ctx, JS_NewFloat64(ctx, v), true);
   }
+  JsString str() {
+    return JsString(ctx, JS_NewStringLen(ctx, "", 0), true);
+  }
   JsString str(kj::StringPtr s) {
     return JsString(ctx, JS_NewStringLen(ctx, s.begin(), s.size()), true);
+  }
+  JsString str(kj::ArrayPtr<const char> s) {
+    return JsString(ctx, JS_NewStringLen(ctx, s.begin(), s.size()), true);
+  }
+  JsString str(kj::ArrayPtr<const uint16_t> s) {
+    return JsString(ctx, JS_NewStringUTF16(ctx, s.begin(), s.size()), true);
+  }
+  JsString strIntern(kj::StringPtr s) {
+    return str(s);
   }
   JsObject obj() {
     return JsObject(ctx, JS_NewObject(ctx), true);
@@ -844,6 +1011,13 @@ class Lock {
   void drainMicrotasks() {
     isolate.drainMicrotasks();
   }
+
+  JsValue makeNativeCallback(kj::Function<JSValue(Lock&, int, JSValueConst*)> fn) {
+    return JsValue(ctx, isolate.makeNativeCallback(ctx, kj::mv(fn)), true);
+  }
+
+  // Enqueues a JS callable onto QuickJS's native microtask job queue (for queueMicrotask).
+  void enqueueMicrotask(const JsValue& callback);
 
   template <typename T>
   PromiseResolverPair<T> newPromiseAndResolver();
@@ -872,6 +1046,12 @@ class Lock {
   // Typed array / ArrayBuffer constructors
   JsValue arrayBuffer(kj::ArrayPtr<const kj::byte> bytes);
   JsValue uint8Array(kj::ArrayPtr<const kj::byte> bytes);
+
+  // Compatibility helper matching upstream js.v8Ref<v8::Value>(jsValue).
+  template <typename T>
+  Value v8Ref(const JsValue& v) {
+    return Value(ctx, v.raw(), false);
+  }
 
   // Compatibility configuration hooks forwarded to IsolateBase (used by configureJsgIsolate)
   void setCaptureThrowsAsRejections(bool v) { isolate.setCaptureThrowsAsRejections(v); }
@@ -907,6 +1087,26 @@ class Lock {
   JSContext* ctx;
   Lock* prevLock = nullptr;
 };
+
+template <typename T>
+inline JsRef<T>::JsRef(Lock& js, const T& handle)
+    : inner(js.getContext(), handle.raw(), false) {}
+
+inline JsRef<JsString> JsString::addRef(Lock& js) const {
+  return JsRef<JsString>(Value(js.getContext(), val, false));
+}
+inline JsRef<JsObject> JsObject::addRef(Lock& js) const {
+  return JsRef<JsObject>(Value(js.getContext(), val, false));
+}
+inline JsRef<JsArrayBuffer> JsArrayBuffer::addRef(Lock& js) const {
+  return JsRef<JsArrayBuffer>(Value(js.getContext(), val, false));
+}
+inline JsRef<JsUint8Array> JsUint8Array::addRef(Lock& js) const {
+  return JsRef<JsUint8Array>(Value(js.getContext(), val, false));
+}
+inline JsRef<JsBufferSource> JsBufferSource::addRef(Lock& js) const {
+  return JsRef<JsBufferSource>(Value(js.getContext(), val, false));
+}
 
 // -----------------------------------------------------------------------------
 // Converter<T>: compile-time C++ <-> QuickJS type conversions
@@ -1043,6 +1243,25 @@ struct Converter<kj::ArrayPtr<const char>> {
   }
 };
 
+template <>
+struct Converter<kj::Array<const char>> {
+  static JSValue wrap(Lock& js, kj::ArrayPtr<const char> s) {
+    return JS_NewStringLen(js.getContext(), s.begin(), s.size());
+  }
+};
+
+template <>
+struct Converter<USVString> {
+  static JSValue wrap(Lock& js, const USVString& s) {
+    return JS_NewStringLen(js.getContext(), s.begin(), s.size());
+  }
+  static kj::Maybe<USVString> tryUnwrap(Lock& js, JSValueConst v) {
+    if (!JS_IsString(v)) return kj::none;
+    return unwrap(js, v);
+  }
+  static USVString unwrap(Lock& js, JSValueConst v);
+};
+
 // --- Raw JS handles ---
 
 template <>
@@ -1059,6 +1278,22 @@ struct Converter<JsValue> {
 };
 
 template <>
+struct Converter<JsString> {
+  static JSValue wrap(Lock& js, const JsString& v) {
+    return v.dup(js.getContext());
+  }
+  static kj::Maybe<JsString> tryUnwrap(Lock& js, JSValueConst v) {
+    if (!JS_IsString(v)) return kj::none;
+    return JsString(js.getContext(), v, false);
+  }
+  static JsString unwrap(Lock& js, JSValueConst v) {
+    JSValue s = JS_ToString(js.getContext(), v);
+    if (JS_IsException(s)) throw JsExceptionThrown();
+    return JsString(js.getContext(), s, true);
+  }
+};
+
+template <>
 struct Converter<JsObject> {
   static JSValue wrap(Lock& js, const JsObject& v) {
     return v.dup(js.getContext());
@@ -1070,6 +1305,74 @@ struct Converter<JsObject> {
   static JsObject unwrap(Lock& js, JSValueConst v) {
     if (!JS_IsObject(v)) throwJsTypeError(js.getContext(), "Expected object");
     return JsObject(js.getContext(), v, false);
+  }
+};
+
+template <>
+struct Converter<JsArrayBuffer> {
+  static JSValue wrap(Lock& js, const JsArrayBuffer& v) {
+    return v.dup(js.getContext());
+  }
+  static kj::Maybe<JsArrayBuffer> tryUnwrap(Lock& js, JSValueConst v) {
+    if (!JS_IsArrayBuffer(v)) return kj::none;
+    return JsArrayBuffer(js.getContext(), v, false);
+  }
+  static JsArrayBuffer unwrap(Lock& js, JSValueConst v) {
+    if (!JS_IsArrayBuffer(v)) throwJsTypeError(js.getContext(), "Expected ArrayBuffer");
+    return JsArrayBuffer(js.getContext(), v, false);
+  }
+};
+
+template <>
+struct Converter<JsUint8Array> {
+  static JSValue wrap(Lock& js, const JsUint8Array& v) {
+    return v.dup(js.getContext());
+  }
+  static kj::Maybe<JsUint8Array> tryUnwrap(Lock& js, JSValueConst v) {
+    if (JS_GetTypedArrayType(v) != JS_TYPED_ARRAY_UINT8) return kj::none;
+    return JsUint8Array(js.getContext(), v, false);
+  }
+  static JsUint8Array unwrap(Lock& js, JSValueConst v) {
+    if (JS_GetTypedArrayType(v) != JS_TYPED_ARRAY_UINT8) {
+      throwJsTypeError(js.getContext(), "Expected Uint8Array");
+    }
+    return JsUint8Array(js.getContext(), v, false);
+  }
+};
+
+template <>
+struct Converter<JsBufferSource> {
+  static JSValue wrap(Lock& js, const JsBufferSource& v) {
+    return v.dup(js.getContext());
+  }
+  static kj::Maybe<JsBufferSource> tryUnwrap(Lock& js, JSValueConst v) {
+    if (JS_IsArrayBuffer(v) || JS_GetTypedArrayType(v) >= 0 || JS_IsDataView(v)) {
+      return JsBufferSource(js.getContext(), v, false);
+    }
+    return kj::none;
+  }
+  static JsBufferSource unwrap(Lock& js, JSValueConst v) {
+    KJ_IF_SOME(res, tryUnwrap(js, v)) {
+      return kj::mv(res);
+    }
+    throwJsTypeError(js.getContext(), "Expected ArrayBuffer or ArrayBufferView");
+  }
+};
+
+template <typename T>
+struct Converter<JsRef<T>> {
+  static JSValue wrap(Lock& js, const JsRef<T>& v) {
+    return JS_DupValue(js.getContext(), v.raw());
+  }
+  static kj::Maybe<JsRef<T>> tryUnwrap(Lock& js, JSValueConst v) {
+    KJ_IF_SOME(handle, Converter<T>::tryUnwrap(js, v)) {
+      return JsRef<T>(Value(js.getContext(), handle.raw(), false));
+    }
+    return kj::none;
+  }
+  static JsRef<T> unwrap(Lock& js, JSValueConst v) {
+    auto handle = Converter<T>::unwrap(js, v);
+    return JsRef<T>(Value(js.getContext(), handle.raw(), false));
   }
 };
 
@@ -1387,8 +1690,25 @@ struct Converter<kj::OneOf<Ts...>> {
     return kj::none;
   }
 
+  template <size_t I>
+  static kj::Maybe<kj::OneOf<Ts...>> tryStringFallbackHelper(Lock& js, JSValueConst v) {
+    if constexpr (I < sizeof...(Ts)) {
+      using Alt = std::tuple_element_t<I, std::tuple<Ts...>>;
+      if constexpr (std::is_same_v<Alt, kj::String> || std::is_same_v<Alt, USVString> ||
+                    std::is_same_v<Alt, JsString>) {
+        return kj::OneOf<Ts...>(fromQuickJs<Alt>(js, v));
+      } else {
+        return tryStringFallbackHelper<I + 1>(js, v);
+      }
+    }
+    return kj::none;
+  }
+
   static kj::Maybe<kj::OneOf<Ts...>> tryUnwrap(Lock& js, JSValueConst v) {
-    return tryUnwrapHelper<0>(js, v);
+    KJ_IF_SOME(exact, tryUnwrapHelper<0>(js, v)) {
+      return kj::mv(exact);
+    }
+    return tryStringFallbackHelper<0>(js, v);
   }
 
   static kj::OneOf<Ts...> unwrap(Lock& js, JSValueConst v) {
@@ -1603,6 +1923,115 @@ T Promise<T>::awaitSync(Lock& js) {
     JS_FreeValue(ctx, res);
     return out;
   }
+}
+
+// Bridges a QuickJS Promise<T> to a true async kj::Promise<T>.
+// Safe to suspend the KJ event loop and release jsg::Lock while waiting; when the JS promise
+// settles (e.g., from a timer or I/O callback), the KJ fulfiller is settled under that lock.
+template <typename T>
+kj::Promise<T> awaitJs(Lock& js, Promise<T> jsPromise) {
+  JSContext* ctx = js.getContext();
+  JSValue raw = jsPromise.raw();
+  if (!JS_IsPromise(raw)) {
+    if constexpr (std::is_void_v<T>) {
+      return kj::READY_NOW;
+    } else {
+      try {
+        return fromQuickJs<T>(js, raw);
+      } catch (JsExceptionThrown&) {
+        return quickJsExceptionToKj(ctx);
+      } catch (kj::Exception& e) {
+        return kj::mv(e);
+      }
+    }
+  }
+
+  JSPromiseStateEnum state = JS_PromiseState(ctx, raw);
+  if (state == JS_PROMISE_FULFILLED) {
+    JSValue res = JS_PromiseResult(ctx, raw);
+    if constexpr (std::is_void_v<T>) {
+      JS_FreeValue(ctx, res);
+      return kj::READY_NOW;
+    } else {
+      try {
+        T val = fromQuickJs<T>(js, res);
+        JS_FreeValue(ctx, res);
+        return kj::mv(val);
+      } catch (JsExceptionThrown&) {
+        JS_FreeValue(ctx, res);
+        return quickJsExceptionToKj(ctx);
+      } catch (kj::Exception& e) {
+        JS_FreeValue(ctx, res);
+        return kj::mv(e);
+      }
+    }
+  } else if (state == JS_PROMISE_REJECTED) {
+    JSValue err = JS_PromiseResult(ctx, raw);
+    auto exc = quickJsValueToKjException(ctx, err);
+    JS_FreeValue(ctx, err);
+    return kj::mv(exc);
+  }
+
+  struct SharedState final: public kj::Refcounted {
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<T>>> fulfiller;
+    explicit SharedState(kj::Own<kj::PromiseFulfiller<T>> f): fulfiller(kj::mv(f)) {}
+  };
+  struct DisarmOnCancel {
+    kj::Own<SharedState> state;
+    explicit DisarmOnCancel(kj::Own<SharedState> s): state(kj::mv(s)) {}
+    ~DisarmOnCancel() noexcept {
+      state->fulfiller = kj::none;
+    }
+  };
+
+  auto paf = kj::newPromiseAndFulfiller<T>();
+  auto shared = kj::refcounted<SharedState>(kj::mv(paf.fulfiller));
+
+  auto onFulfill = js.makeNativeCallback(
+      [shared = kj::addRef(*shared)](Lock& cbJs, int argc, JSValueConst* argv) mutable -> JSValue {
+        KJ_IF_SOME(f, shared->fulfiller) {
+          auto owned = kj::mv(f);
+          shared->fulfiller = kj::none;
+          try {
+            if constexpr (std::is_void_v<T>) {
+              owned->fulfill();
+            } else {
+              JSValueConst arg = argc > 0 ? argv[0] : JS_UNDEFINED;
+              owned->fulfill(fromQuickJs<T>(cbJs, arg));
+            }
+          } catch (JsExceptionThrown&) {
+            owned->reject(quickJsExceptionToKj(cbJs.getContext()));
+          } catch (kj::Exception& e) {
+            owned->reject(kj::mv(e));
+          }
+        }
+        return JS_UNDEFINED;
+      });
+
+  auto onReject = js.makeNativeCallback(
+      [shared = kj::addRef(*shared)](Lock& cbJs, int argc, JSValueConst* argv) mutable -> JSValue {
+        KJ_IF_SOME(f, shared->fulfiller) {
+          auto owned = kj::mv(f);
+          shared->fulfiller = kj::none;
+          JSValueConst arg = argc > 0 ? argv[0] : JS_UNDEFINED;
+          owned->reject(quickJsValueToKjException(cbJs.getContext(), arg));
+        }
+        return JS_UNDEFINED;
+      });
+
+  JSValue thenProp = JS_GetPropertyStr(ctx, raw, "then");
+  if (JS_IsException(thenProp)) {
+    return quickJsExceptionToKj(ctx);
+  }
+  JSValue args[2] = {onFulfill.raw(), onReject.raw()};
+  JSValue thenRes = JS_Call(ctx, thenProp, raw, 2, args);
+  JS_FreeValue(ctx, thenProp);
+  if (JS_IsException(thenRes)) {
+    return quickJsExceptionToKj(ctx);
+  }
+  JS_FreeValue(ctx, thenRes);
+
+  return paf.promise.attach(kj::heap<DisarmOnCancel>(kj::mv(shared)));
 }
 
 // --- JSG_STRUCT support ---

@@ -4,10 +4,16 @@
 
 #include "blob.h"
 
+#if WORKERD_ENABLE_STREAMS
 #include <workerd/api/streams/readable.h>
+#endif
 #include <workerd/io/features.h>
+#include <workerd/io/io-util.h>
+#include <workerd/io/worker.h>
+#if !WORKERD_ESP32
 #include <workerd/io/observer.h>
 #include <workerd/util/mimetype.h>
+#endif
 
 #include <cmath>
 
@@ -311,31 +317,41 @@ jsg::Ref<Blob> Blob::slice(jsg::Lock& js,
 }
 
 jsg::Promise<jsg::JsRef<jsg::JsArrayBuffer>> Blob::arrayBuffer(jsg::Lock& js) {
+#if !WORKERD_ESP32
   FeatureObserver::maybeRecordUse(FeatureObserver::Feature::BLOB_AS_ARRAY_BUFFER);
+#endif
   auto ret = jsg::JsArrayBuffer::create(js, getData(js));
   return js.resolvedPromise(ret.addRef(js));
 }
 
 jsg::Promise<jsg::JsRef<jsg::JsUint8Array>> Blob::bytes(jsg::Lock& js) {
+#if !WORKERD_ESP32
   FeatureObserver::maybeRecordUse(FeatureObserver::Feature::BLOB_AS_ARRAY_BUFFER);
+#endif
   auto ret = jsg::JsUint8Array::create(js, getData(js));
   return js.resolvedPromise(ret.addRef(js));
 }
 
 jsg::Promise<jsg::JsRef<jsg::JsString>> Blob::text(jsg::Lock& js) {
+#if !WORKERD_ESP32
   FeatureObserver::maybeRecordUse(FeatureObserver::Feature::BLOB_AS_TEXT);
+#endif
   // Using js.str here instead of returning kj::String avoids an additional
   // intermediate allocation and copy of the string data.
   return js.resolvedPromise(js.str(getData(js).asChars()).addRef(js));
 }
 
+#if WORKERD_ENABLE_STREAMS
 JsReadableStream Blob::stream(jsg::Lock& js) {
+#if !WORKERD_ESP32
   FeatureObserver::maybeRecordUse(FeatureObserver::Feature::BLOB_AS_STREAM);
+#endif
   // Pass no backing so that newMemorySource copies: our data is a V8 ArrayBuffer, and the
   // stream is read from the kj event loop where the isolate's MPK-protected sandbox pages
   // are unreadable.
   return JsReadableStream::create(js, IoContext::current(), newMemorySource(getData(js)));
 }
+#endif
 
 // =======================================================================================
 
@@ -403,6 +419,7 @@ jsg::Ref<File> File::constructor(
   return js.alloc<File>(kj::mv(name), kj::mv(type), lastModified);
 }
 
+#if WORKERD_ENABLE_SERIALIZATION
 void Blob::serialize(jsg::Lock& js, jsg::Serializer& serializer) {
   // TODO(perf): For JSRPC, copying the data is necessary. For
   // structuredClone, we should find a way for the clones to
@@ -431,5 +448,6 @@ jsg::Ref<Blob> Blob::deserialize(
   auto ab = jsg::JsArrayBuffer::create(js, bytes);
   return js.alloc<Blob>(js, jsg::JsBufferSource(ab), kj::mv(type));
 }
+#endif
 
 }  // namespace workerd::api

@@ -217,6 +217,8 @@ struct EspHttpServer::Impl {
             break;
           }
           try {
+            // Sync kj::Timer to current esp_timer wall clock before scheduling any request timers.
+            eventPort.poll();
             kj::HttpHeaders kjHeaders(headerTable);
             for (const auto& hdr: pending->reqHeaders) {
               kjHeaders.addPtrPtr(hdr.name, hdr.value);

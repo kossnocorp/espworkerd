@@ -1,6 +1,9 @@
 #include "url.h"
 
+#include <workerd/util/features-config.h>
+#if !WORKERD_ESP32
 #include <workerd/util/sentry.h>
+#endif
 #include <workerd/util/strings.h>
 
 #include <kj/hash.h>
@@ -10,8 +13,10 @@ extern "C" {
 }
 #include "ada.h"
 
+#if WORKERD_ENABLE_ICU
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
+#endif
 
 #include <kj/debug.h>
 #include <kj/string-tree.h>
@@ -606,12 +611,23 @@ inline bool isValidHostnameInput(kj::StringPtr input) {
 
 inline bool isValidCodepoint(uint32_t codepoint, bool first) {
   // https://tc39.es/ecma262/#prod-IdentifierStart
+#if WORKERD_ENABLE_ICU
   if (first) {
     return codepoint == '$' || codepoint == '_' || u_hasBinaryProperty(codepoint, UCHAR_ID_START);
   }
   return codepoint == '$' || codepoint == 0x200C ||  // Zero-width non-joiner
       codepoint == 0x200D ||                         // Zero-width joiner
       u_hasBinaryProperty(codepoint, UCHAR_ID_CONTINUE);
+#else
+  if (first) {
+    return codepoint == '$' || codepoint == '_' ||
+        (codepoint >= 'A' && codepoint <= 'Z') || (codepoint >= 'a' && codepoint <= 'z') ||
+        codepoint >= 0x80;
+  }
+  return codepoint == '$' || codepoint == '_' || codepoint == 0x200C || codepoint == 0x200D ||
+      (codepoint >= 'A' && codepoint <= 'Z') || (codepoint >= 'a' && codepoint <= 'z') ||
+      (codepoint >= '0' && codepoint <= '9') || codepoint >= 0x80;
+#endif
 };
 
 inline kj::Maybe<kj::String> strFromMaybePtr(const kj::Maybe<kj::StringPtr>& ptr) {
@@ -1016,7 +1032,35 @@ UrlPattern::Result<kj::Array<Token>> tokenize(kj::StringPtr input, Token::Policy
       // UTF8 bytes but the predicate needs to check the decoded codepoint
       // rather than looking at individual bytes. The macro will advance pos
       // at is scans.
+#if WORKERD_ENABLE_ICU
       U8_NEXT_OR_FFFD(input.begin(), pos, input.size(), codepoint);
+#else
+      {
+        uint8_t b0 = static_cast<uint8_t>(input[pos++]);
+        if (b0 < 0x80) {
+          codepoint = b0;
+        } else if ((b0 & 0xE0) == 0xC0 && pos < input.size() &&
+            (static_cast<uint8_t>(input[pos]) & 0xC0) == 0x80) {
+          codepoint = ((b0 & 0x1F) << 6) | (static_cast<uint8_t>(input[pos++]) & 0x3F);
+        } else if ((b0 & 0xF0) == 0xE0 && pos + 1 < input.size() &&
+            (static_cast<uint8_t>(input[pos]) & 0xC0) == 0x80 &&
+            (static_cast<uint8_t>(input[pos + 1]) & 0xC0) == 0x80) {
+          codepoint = ((b0 & 0x0F) << 12) | ((static_cast<uint8_t>(input[pos]) & 0x3F) << 6) |
+              (static_cast<uint8_t>(input[pos + 1]) & 0x3F);
+          pos += 2;
+        } else if ((b0 & 0xF8) == 0xF0 && pos + 2 < input.size() &&
+            (static_cast<uint8_t>(input[pos]) & 0xC0) == 0x80 &&
+            (static_cast<uint8_t>(input[pos + 1]) & 0xC0) == 0x80 &&
+            (static_cast<uint8_t>(input[pos + 2]) & 0xC0) == 0x80) {
+          codepoint = ((b0 & 0x07) << 18) | ((static_cast<uint8_t>(input[pos]) & 0x3F) << 12) |
+              ((static_cast<uint8_t>(input[pos + 1]) & 0x3F) << 6) |
+              (static_cast<uint8_t>(input[pos + 2]) & 0x3F);
+          pos += 3;
+        } else {
+          codepoint = 0xFFFD;
+        }
+      }
+#endif
       KJ_DASSERT(pos <= input.size());
       // If our read codepoint does not match the predicate, we do not want to
       // advance and we stop scanning.
@@ -1707,7 +1751,9 @@ bool protocolComponentMatchesSpecialScheme(
     return false;
   }
   if (regex.size() > kMaxProtocolRegexWarnLen) {
+#if !WORKERD_ESP32
     LOG_PERIODICALLY(WARNING, "NOSENTRY VULN-136606 Used large regex in urlpattern", regex.size());
+#endif
   }
   try {
     std::regex rx(regex.begin(), regex.size());

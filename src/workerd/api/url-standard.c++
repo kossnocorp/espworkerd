@@ -5,14 +5,18 @@
 #include "url-standard.h"
 
 #include "blob.h"
+#if !WORKERD_ESP32
 #include "util.h"
+#endif
 
 #include <workerd/io/features.h>
 
+#if WORKERD_ENABLE_ICU
 #include <unicode/uchar.h>
 #include <unicode/uidna.h>
 #include <unicode/ustring.h>
 #include <unicode/utf8.h>
+#endif
 
 #include <kj/array.h>
 

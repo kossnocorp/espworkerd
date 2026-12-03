@@ -63,15 +63,27 @@ kj::HttpMethod parseMethodOrThrow(kj::StringPtr methodStr) {
 
 Body::ExtractedBody Body::extractBody(jsg::Lock& js, Initializer init) {
   KJ_SWITCH_ONEOF(init) {
+    KJ_CASE_ONEOF(blob, jsg::Ref<Blob>) {
+      auto data = blob->getData(js);
+      auto bytes = kj::heapArray<kj::byte>(data.size());
+      if (data.size() > 0) {
+        std::memcpy(bytes.begin(), data.begin(), data.size());
+      }
+      kj::Maybe<kj::String> ct = kj::none;
+      if (blob->getType().size() > 0) {
+        ct = kj::str(blob->getType());
+      }
+      return ExtractedBody{kj::mv(bytes), kj::mv(ct)};
+    }
+    KJ_CASE_ONEOF(arr, kj::Array<kj::byte>) {
+      return ExtractedBody{kj::mv(arr), kj::none};
+    }
     KJ_CASE_ONEOF(str, kj::String) {
       auto bytes = kj::heapArray<kj::byte>(str.size());
       if (str.size() > 0) {
         std::memcpy(bytes.begin(), str.begin(), str.size());
       }
       return ExtractedBody{kj::mv(bytes), kj::str("text/plain;charset=UTF-8")};
-    }
-    KJ_CASE_ONEOF(arr, kj::Array<kj::byte>) {
-      return ExtractedBody{kj::mv(arr), kj::none};
     }
   }
   KJ_UNREACHABLE;
@@ -85,6 +97,9 @@ Body::Body(kj::Maybe<ExtractedBody> body, Headers& headers) {
       }
     }
     bodyBytes = kj::mv(b.bytes);
+  }
+  KJ_IF_SOME(ct, headers.getCommon(jsg::Lock::from(nullptr), capnp::CommonHeaderName::CONTENT_TYPE)) {
+    bodyContentType = kj::mv(ct);
   }
 }
 
@@ -131,6 +146,17 @@ jsg::Promise<jsg::JsValue> Body::arrayBuffer(jsg::Lock& js) {
 jsg::Promise<jsg::JsValue> Body::bytes(jsg::Lock& js) {
   auto data = consumeBody(js);
   return js.resolvedPromise<jsg::JsValue>(js.uint8Array(data.asPtr()));
+}
+
+jsg::Promise<jsg::Ref<Blob>> Body::blob(jsg::Lock& js) {
+  auto data = consumeBody(js);
+  auto type = kj::str(bodyContentType);
+  if (data.size() == 0) {
+    return js.resolvedPromise<jsg::Ref<Blob>>(js.alloc<Blob>(kj::mv(type)));
+  }
+  auto ab = jsg::JsArrayBuffer::create(js, data.asPtr());
+  return js.resolvedPromise<jsg::Ref<Blob>>(
+      js.alloc<Blob>(js, jsg::JsBufferSource(ab), kj::mv(type)));
 }
 
 // -----------------------------------------------------------------------------

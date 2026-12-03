@@ -32,13 +32,25 @@ constexpr const char* kWorkerModule = R"JS(
 export default {
   async fetch(request, env, ctx) {
     console.log("Worker fetch:", request.method, request.url);
-    if (request.url.endsWith("/info")) {
+    const url = new URL(request.url);
+    if (url.pathname === "/info") {
       return Response.json({
         runtime: "workerd-esp32",
         engine: "QuickJS-NG",
         method: request.method,
-        url: request.url,
+        url: url.href,
+        pathname: url.pathname,
+        query: Object.fromEntries(url.searchParams.entries()),
         userAgent: request.headers.get("user-agent"),
+      });
+    }
+    if (url.pathname === "/delay") {
+      const ms = Math.min(2000, Math.max(0, Number(url.searchParams.get("ms") || "25")));
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      const encoded = new TextEncoder().encode(`Delayed ${ms}ms on ESP32!`);
+      const blob = new Blob([encoded], { type: "text/plain; charset=utf-8" });
+      return new Response(new TextDecoder().decode(await blob.bytes()), {
+        headers: { "X-Powered-By": "workerd-esp32" },
       });
     }
     return new Response("Hello from ESP32!", {

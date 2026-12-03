@@ -7,6 +7,7 @@
 // Slim Fetch API (Body, Request, Response) for WORKERD_ESP32 builds.
 // Uses real upstream workerd::api::Headers and kj::HttpService::Response.
 
+#include <workerd/api/blob.h>
 #include <workerd/api/headers.h>
 #include <workerd/io/compatibility-date.capnp.h>
 #include <workerd/jsg/jsg.h>
@@ -18,7 +19,7 @@ namespace workerd::api {
 
 class Body: public jsg::Object {
  public:
-  using Initializer = kj::OneOf<kj::String, kj::Array<kj::byte>>;
+  using Initializer = kj::OneOf<jsg::Ref<Blob>, kj::Array<kj::byte>, kj::String>;
 
   struct ExtractedBody {
     kj::Array<kj::byte> bytes;
@@ -44,6 +45,7 @@ class Body: public jsg::Object {
   jsg::Promise<jsg::JsValue> json(jsg::Lock& js);
   jsg::Promise<jsg::JsValue> arrayBuffer(jsg::Lock& js);
   jsg::Promise<jsg::JsValue> bytes(jsg::Lock& js);
+  jsg::Promise<jsg::Ref<Blob>> blob(jsg::Lock& js);
 
   JSG_RESOURCE_TYPE(Body, CompatibilityFlags::Reader flags) {
     JSG_READONLY_PROTOTYPE_PROPERTY(bodyUsed, getBodyUsed);
@@ -51,6 +53,7 @@ class Body: public jsg::Object {
     JSG_METHOD(json);
     JSG_METHOD(arrayBuffer);
     JSG_METHOD(bytes);
+    JSG_METHOD(blob);
   }
 
  protected:
@@ -58,6 +61,7 @@ class Body: public jsg::Object {
   kj::Array<kj::byte> consumeBody(jsg::Lock& js);
 
   kj::Maybe<kj::Array<kj::byte>> bodyBytes;
+  kj::String bodyContentType;
   bool bodyUsed = false;
 };
 

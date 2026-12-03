@@ -51,15 +51,22 @@ bool EspEventPort::wait() {
   }
 
   auto now = currentTime();
-  timer.advanceTo(now);
   auto timeoutMs = timer.timeoutToNextEvent(now, kj::MILLISECONDS, 60000);
+  KJ_IF_SOME(ms, timeoutMs) {
+    if (ms == 0) {
+      // At least one timer is already due; fire it and return to the KJ EventLoop immediately
+      // instead of sleeping.
+      timer.advanceTo(now);
+      return woken.exchange(false, std::memory_order_acq_rel);
+    }
+  }
+  timer.advanceTo(now);
 
 #ifdef ESP_PLATFORM
   TickType_t ticks = portMAX_DELAY;
   KJ_IF_SOME(ms, timeoutMs) {
-    // Wait at least 1 tick if ms > 0 so we don't busy-spin on sub-tick delays.
-    ticks = (ms == 0) ? 0 : pdMS_TO_TICKS(ms);
-    if (ms > 0 && ticks == 0) {
+    ticks = pdMS_TO_TICKS(ms);
+    if (ticks == 0) {
       ticks = 1;
     }
   }

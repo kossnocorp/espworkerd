@@ -38,6 +38,44 @@ void wrappableGcMark(JSRuntime* rt, JSValueConst val, JS_MarkFunc* markFunc) {
   }
 }
 
+using NativeClosureFn = kj::Function<JSValue(Lock&, int, JSValueConst*)>;
+
+void nativeClosureFinalizer(JSRuntime*, JSValue val) {
+  JSClassID classId = JS_GetClassID(val);
+  void* opaque = JS_GetOpaque(val, classId);
+  if (opaque != nullptr) {
+    JS_SetOpaque(val, nullptr);
+    delete static_cast<NativeClosureFn*>(opaque);
+  }
+}
+
+JSValue nativeClosureTrampoline(
+    JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int, JSValue* funcData) {
+  JSClassID classId = JS_GetClassID(funcData[0]);
+  auto* fn = static_cast<NativeClosureFn*>(JS_GetOpaque(funcData[0], classId));
+  if (fn == nullptr) return JS_UNDEFINED;
+  Lock& js = Lock::from(ctx);
+  try {
+    return (*fn)(js, argc, argv);
+  } catch (JsExceptionThrown&) {
+    return JS_EXCEPTION;
+  } catch (kj::Exception& e) {
+    return kjExceptionToQuickJs(ctx, kj::mv(e));
+  }
+}
+
+JSValue microtaskJobTrampoline(JSContext* ctx, int argc, JSValueConst* argv) {
+  if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+    return JS_UNDEFINED;
+  }
+  JSValue res = JS_Call(ctx, argv[0], JS_UNDEFINED, 0, nullptr);
+  if (JS_IsException(res)) {
+    return JS_EXCEPTION;
+  }
+  JS_FreeValue(ctx, res);
+  return JS_UNDEFINED;
+}
+
 JSValue jsConsoleLog(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic) {
   kj::Vector<kj::String> parts;
   for (int i = 0; i < argc; ++i) {
@@ -130,24 +168,31 @@ JSValue kjExceptionToQuickJs(JSContext* ctx, kj::Exception&& e) {
   return JS_Throw(ctx, err);
 }
 
-kj::Exception quickJsExceptionToKj(JSContext* ctx) {
-  JSValue exc = JS_GetException(ctx);
+kj::Exception quickJsValueToKjException(JSContext* ctx, JSValueConst exc) {
   const char* msg = JS_ToCString(ctx, exc);
   kj::String desc = msg ? kj::heapString(msg) : kj::str("Unknown JS exception");
   if (msg) JS_FreeCString(ctx, msg);
 
-  JSValue stackVal = JS_GetPropertyStr(ctx, exc, "stack");
-  if (!JS_IsUndefined(stackVal) && !JS_IsNull(stackVal) && !JS_IsException(stackVal)) {
-    const char* stackStr = JS_ToCString(ctx, stackVal);
-    if (stackStr != nullptr && stackStr[0] != '\0') {
-      desc = kj::str(desc, "\n", stackStr);
+  if (JS_IsObject(exc)) {
+    JSValue stackVal = JS_GetPropertyStr(ctx, exc, "stack");
+    if (!JS_IsUndefined(stackVal) && !JS_IsNull(stackVal) && !JS_IsException(stackVal)) {
+      const char* stackStr = JS_ToCString(ctx, stackVal);
+      if (stackStr != nullptr && stackStr[0] != '\0') {
+        desc = kj::str(desc, "\n", stackStr);
+      }
+      if (stackStr) JS_FreeCString(ctx, stackStr);
     }
-    if (stackStr) JS_FreeCString(ctx, stackStr);
+    JS_FreeValue(ctx, stackVal);
   }
-  JS_FreeValue(ctx, stackVal);
-  JS_FreeValue(ctx, exc);
 
   return kj::Exception(kj::Exception::Type::FAILED, __FILE__, __LINE__, kj::mv(desc));
+}
+
+kj::Exception quickJsExceptionToKj(JSContext* ctx) {
+  JSValue exc = JS_GetException(ctx);
+  auto out = quickJsValueToKjException(ctx, exc);
+  JS_FreeValue(ctx, exc);
+  return out;
 }
 
 [[noreturn]] void throwJsError(JSContext* ctx, kj::StringPtr message) {
@@ -160,6 +205,15 @@ kj::Exception quickJsExceptionToKj(JSContext* ctx) {
 [[noreturn]] void throwJsTypeError(JSContext* ctx, kj::StringPtr message) {
   JS_ThrowTypeError(ctx, "%.*s", static_cast<int>(message.size()), message.begin());
   throw JsExceptionThrown();
+}
+
+[[noreturn]] void throwTypeError(
+    JSRuntime*, TypeErrorContext context, kj::StringPtr expectedType) {
+  Lock& js = Lock::from(nullptr);
+  auto msg = context.name != nullptr
+      ? kj::str("Invalid ", context.name, ": expected ", expectedType)
+      : kj::str("Expected ", expectedType);
+  throwJsTypeError(js.getContext(), msg);
 }
 
 // -----------------------------------------------------------------------------
@@ -204,6 +258,217 @@ void Wrappable::detachQuickJsWrapper() {
 
 kj::String JsValue::toString(Lock& js) const {
   return Converter<kj::String>::unwrap(js, val);
+}
+
+JsString JsString::create(Lock& js, kj::ArrayPtr<const char> utf8) {
+  return JsString(js.getContext(), JS_NewStringLen(js.getContext(), utf8.begin(), utf8.size()), true);
+}
+
+JsString JsString::createUtf16(Lock& js, kj::ArrayPtr<const uint16_t> utf16) {
+  return JsString(
+      js.getContext(), JS_NewStringUTF16(js.getContext(), utf16.begin(), utf16.size()), true);
+}
+
+namespace {
+
+// Resolves the byte range of an ArrayBuffer, TypedArray, or DataView.
+kj::ArrayPtr<kj::byte> getBufferSourceBytes(JSContext* ctx, JSValueConst val) {
+  if (ctx == nullptr) return nullptr;
+  if (JS_IsArrayBuffer(val)) {
+    size_t size = 0;
+    uint8_t* ptr = JS_GetArrayBuffer(ctx, &size, val);
+    return ptr != nullptr ? kj::arrayPtr(reinterpret_cast<kj::byte*>(ptr), size) : nullptr;
+  }
+  if (JS_GetTypedArrayType(val) >= 0) {
+    size_t offset = 0, byteLen = 0, bpe = 0;
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, val, &offset, &byteLen, &bpe);
+    if (JS_IsException(ab)) {
+      JS_FreeValue(ctx, JS_GetException(ctx));
+      return nullptr;
+    }
+    size_t abSize = 0;
+    uint8_t* ptr = JS_GetArrayBuffer(ctx, &abSize, ab);
+    JS_FreeValue(ctx, ab);
+    if (ptr == nullptr || offset + byteLen > abSize) return nullptr;
+    return kj::arrayPtr(reinterpret_cast<kj::byte*>(ptr + offset), byteLen);
+  }
+  if (JS_IsDataView(val)) {
+    JSValue ab = JS_GetPropertyStr(ctx, val, "buffer");
+    JSValue offVal = JS_GetPropertyStr(ctx, val, "byteOffset");
+    JSValue lenVal = JS_GetPropertyStr(ctx, val, "byteLength");
+    uint32_t off = 0, len = 0;
+    JS_ToUint32(ctx, &off, offVal);
+    JS_ToUint32(ctx, &len, lenVal);
+    JS_FreeValue(ctx, offVal);
+    JS_FreeValue(ctx, lenVal);
+    size_t abSize = 0;
+    uint8_t* ptr = JS_IsArrayBuffer(ab) ? JS_GetArrayBuffer(ctx, &abSize, ab) : nullptr;
+    JS_FreeValue(ctx, ab);
+    if (ptr == nullptr || static_cast<size_t>(off) + static_cast<size_t>(len) > abSize) {
+      return nullptr;
+    }
+    return kj::arrayPtr(reinterpret_cast<kj::byte*>(ptr + off), len);
+  }
+  return nullptr;
+}
+
+bool isBufferResizable(JSContext* ctx, JSValueConst val) {
+  if (ctx == nullptr) return false;
+  JSValue ab = JS_UNDEFINED;
+  if (JS_IsArrayBuffer(val)) {
+    ab = JS_DupValue(ctx, val);
+  } else if (JS_GetTypedArrayType(val) >= 0) {
+    ab = JS_GetTypedArrayBuffer(ctx, val, nullptr, nullptr, nullptr);
+    if (JS_IsException(ab)) {
+      JS_FreeValue(ctx, JS_GetException(ctx));
+      return false;
+    }
+  } else if (JS_IsDataView(val)) {
+    ab = JS_GetPropertyStr(ctx, val, "buffer");
+  } else {
+    return false;
+  }
+  JSValue resizableVal = JS_GetPropertyStr(ctx, ab, "resizable");
+  bool resizable = JS_ToBool(ctx, resizableVal) > 0;
+  JS_FreeValue(ctx, resizableVal);
+  JS_FreeValue(ctx, ab);
+  return resizable;
+}
+
+void appendUtf8CodePoint(kj::Vector<char>& out, uint32_t cp) {
+  if (cp <= 0x7F) {
+    out.add(static_cast<char>(cp));
+  } else if (cp <= 0x7FF) {
+    out.add(static_cast<char>(0xC0 | (cp >> 6)));
+    out.add(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp <= 0xFFFF) {
+    out.add(static_cast<char>(0xE0 | (cp >> 12)));
+    out.add(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.add(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    out.add(static_cast<char>(0xF0 | (cp >> 18)));
+    out.add(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out.add(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.add(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+}
+
+}  // namespace
+
+USVString Converter<USVString>::unwrap(Lock& js, JSValueConst v) {
+  JSContext* ctx = js.getContext();
+  size_t len = 0;
+  const uint16_t* u16 = JS_ToCStringLenUTF16(ctx, &len, v);
+  if (u16 == nullptr) {
+    throw JsExceptionThrown();
+  }
+  kj::Vector<char> utf8(len);
+  for (size_t i = 0; i < len; ++i) {
+    uint32_t unit = u16[i];
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+      if (i + 1 < len && u16[i + 1] >= 0xDC00 && u16[i + 1] <= 0xDFFF) {
+        uint32_t cp = 0x10000 + (((unit - 0xD800) << 10) | (u16[i + 1] - 0xDC00));
+        appendUtf8CodePoint(utf8, cp);
+        ++i;
+      } else {
+        appendUtf8CodePoint(utf8, 0xFFFD);
+      }
+    } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+      appendUtf8CodePoint(utf8, 0xFFFD);
+    } else {
+      appendUtf8CodePoint(utf8, unit);
+    }
+  }
+  JS_FreeCStringUTF16(ctx, u16);
+  return USVString(kj::heapString(utf8.begin(), utf8.size()));
+}
+
+JsArrayBuffer JsArrayBuffer::create(Lock& js, size_t byteLength) {
+  JSContext* c = js.getContext();
+  auto zeros = kj::heapArray<uint8_t>(byteLength);
+  if (byteLength > 0) std::memset(zeros.begin(), 0, byteLength);
+  JSValue ab = JS_NewArrayBufferCopy(c, zeros.begin(), byteLength);
+  if (JS_IsException(ab)) throw JsExceptionThrown();
+  return JsArrayBuffer(c, ab, true);
+}
+
+JsArrayBuffer JsArrayBuffer::create(Lock& js, kj::ArrayPtr<const kj::byte> bytes) {
+  JSContext* c = js.getContext();
+  JSValue ab = JS_NewArrayBufferCopy(
+      c, reinterpret_cast<const uint8_t*>(bytes.begin()), bytes.size());
+  if (JS_IsException(ab)) throw JsExceptionThrown();
+  return JsArrayBuffer(c, ab, true);
+}
+
+size_t JsArrayBuffer::size() const {
+  return getBufferSourceBytes(ctx, val).size();
+}
+
+kj::ArrayPtr<kj::byte> JsArrayBuffer::asArrayPtr() {
+  return getBufferSourceBytes(ctx, val);
+}
+
+kj::ArrayPtr<const kj::byte> JsArrayBuffer::asArrayPtr() const {
+  return getBufferSourceBytes(ctx, val);
+}
+
+bool JsArrayBuffer::isResizable() const {
+  return isBufferResizable(ctx, val);
+}
+
+JsUint8Array JsUint8Array::create(Lock& js, size_t byteLength) {
+  JSContext* c = js.getContext();
+  JSValue lenVal = JS_NewInt64(c, static_cast<int64_t>(byteLength));
+  JSValue ta = JS_NewTypedArray(c, 1, &lenVal, JS_TYPED_ARRAY_UINT8);
+  JS_FreeValue(c, lenVal);
+  if (JS_IsException(ta)) throw JsExceptionThrown();
+  return JsUint8Array(c, ta, true);
+}
+
+JsUint8Array JsUint8Array::create(Lock& js, kj::ArrayPtr<const kj::byte> bytes) {
+  JSContext* c = js.getContext();
+  JSValue ta = JS_NewUint8ArrayCopy(
+      c, reinterpret_cast<const uint8_t*>(bytes.begin()), bytes.size());
+  if (JS_IsException(ta)) throw JsExceptionThrown();
+  return JsUint8Array(c, ta, true);
+}
+
+size_t JsUint8Array::size() const {
+  return getBufferSourceBytes(ctx, val).size();
+}
+
+kj::ArrayPtr<kj::byte> JsUint8Array::asBytePtr() {
+  return getBufferSourceBytes(ctx, val);
+}
+
+kj::ArrayPtr<const kj::byte> JsUint8Array::asBytePtrConst() const {
+  return getBufferSourceBytes(ctx, val);
+}
+
+JsUint8Array JsUint8Array::slice(Lock& js, size_t newLength) const {
+  auto bytes = asBytePtrConst();
+  size_t len = kj::min(bytes.size(), newLength);
+  return JsUint8Array::create(js, bytes.first(len));
+}
+
+bool JsUint8Array::isResizable() const {
+  return isBufferResizable(ctx, val);
+}
+
+size_t JsBufferSource::size() const {
+  return getBufferSourceBytes(ctx, val).size();
+}
+
+kj::ArrayPtr<kj::byte> JsBufferSource::asArrayPtr() {
+  return getBufferSourceBytes(ctx, val);
+}
+
+kj::ArrayPtr<const kj::byte> JsBufferSource::asArrayPtr() const {
+  return getBufferSourceBytes(ctx, val);
+}
+
+bool JsBufferSource::isResizable() const {
+  return isBufferResizable(ctx, val);
 }
 
 JsValue JsObject::get(Lock& js, kj::StringPtr key) const {
@@ -264,6 +529,13 @@ IsolateBase::IsolateBase(size_t memoryLimitBytes, size_t maxStackBytes) {
   }
   defaultCtx = JS_NewContext(rt);
   KJ_ASSERT(defaultCtx != nullptr, "Failed to create QuickJS context");
+
+  JS_NewClassID(rt, &nativeClosureClassId);
+  JSClassDef closureDef{};
+  closureDef.class_name = "JsgNativeClosure";
+  closureDef.finalizer = nativeClosureFinalizer;
+  KJ_ASSERT(JS_NewClass(rt, nativeClosureClassId, &closureDef) == 0,
+      "Failed to register JsgNativeClosure class");
 }
 
 IsolateBase::~IsolateBase() noexcept(false) {
@@ -337,6 +609,22 @@ void IsolateBase::registerGlobalClass(
   }
 }
 
+JSValue IsolateBase::makeNativeCallback(
+    JSContext* ctx, kj::Function<JSValue(Lock&, int, JSValueConst*)> fn) {
+  JSValue holder = JS_NewObjectClass(ctx, nativeClosureClassId);
+  if (JS_IsException(holder)) {
+    throw JsExceptionThrown();
+  }
+  auto* boxed = new NativeClosureFn(kj::mv(fn));
+  JS_SetOpaque(holder, boxed);
+  JSValue func = JS_NewCFunctionData(ctx, nativeClosureTrampoline, 0, 0, 1, &holder);
+  JS_FreeValue(ctx, holder);
+  if (JS_IsException(func)) {
+    throw JsExceptionThrown();
+  }
+  return func;
+}
+
 void IsolateBase::drainMicrotasks() {
   JSContext* jobCtx = nullptr;
   for (;;) {
@@ -351,7 +639,8 @@ void IsolateBase::drainMicrotasks() {
 }
 
 Lock::Lock(IsolateBase& isolate, JSContext* ctx)
-    : isolate(isolate),
+    : v8Isolate(isolate.getRuntime()),
+      isolate(isolate),
       ctx(ctx),
       prevLock(currentLock) {
   currentLock = this;
@@ -364,6 +653,16 @@ Lock::~Lock() noexcept {
 Lock& Lock::from(JSContext* ctx) {
   KJ_ASSERT(currentLock != nullptr, "No active jsg::Lock on current thread");
   return *currentLock;
+}
+
+void Lock::enqueueMicrotask(const JsValue& callback) {
+  if (!JS_IsFunction(ctx, callback.raw())) {
+    throwJsTypeError(ctx, "queueMicrotask requires a function argument");
+  }
+  JSValueConst fnVal = callback.raw();
+  if (JS_EnqueueJob(ctx, microtaskJobTrampoline, 1, &fnVal) < 0) {
+    throw JsExceptionThrown();
+  }
 }
 
 JsObject Lock::evalModule(kj::StringPtr code, kj::StringPtr filename) {

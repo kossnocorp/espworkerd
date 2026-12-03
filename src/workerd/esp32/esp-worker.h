@@ -44,14 +44,31 @@ class Worker final: public kj::AtomicRefcounted {
   class Script;
   class Lock;
 
-  // Holds a QuickJS-NG isolate + registered Workers Web APIs (Headers, Request, Response, console).
+  // Holds a QuickJS-NG isolate + registered Workers Web APIs.
   class Isolate final: public kj::AtomicRefcounted {
    public:
+    class LimitEnforcer {
+     public:
+      explicit LimitEnforcer(size_t maxBlobBytes = 512 * 1024): maxBlobBytes(maxBlobBytes) {}
+      size_t getBlobSizeLimit() const {
+        return maxBlobBytes;
+      }
+
+     private:
+      size_t maxBlobBytes;
+    };
+
     explicit Isolate(
         size_t memoryLimitBytes = 256 * 1024,
         size_t maxStackBytes = 16 * 1024);
     ~Isolate() noexcept(false);
     KJ_DISALLOW_COPY_AND_MOVE(Isolate);
+
+    static const Isolate& from(jsg::Lock& js) {
+      auto* owner = static_cast<const Isolate*>(js.getIsolate().getEmbedderOwner());
+      KJ_ASSERT(owner != nullptr, "jsg::IsolateBase has no Worker::Isolate owner");
+      return *owner;
+    }
 
     jsg::IsolateBase& getJsgIsolate() const {
       return *const_cast<jsg::IsolateBase*>(jsgIsolate.get());
@@ -59,8 +76,14 @@ class Worker final: public kj::AtomicRefcounted {
     const Api& getApi() const {
       return *api;
     }
+    const LimitEnforcer& getLimitEnforcer() const {
+      return limitEnforcer;
+    }
     CompatibilityFlags::Reader getFeatureFlags() const {
       return featureFlags;
+    }
+    TimeoutId::Generator& getTimeoutIdGenerator() const {
+      return timeoutIdGenerator;
     }
 
    private:
@@ -68,6 +91,8 @@ class Worker final: public kj::AtomicRefcounted {
     CompatibilityFlags::Reader featureFlags;
     kj::Own<Api> api;
     kj::Own<jsg::IsolateBase> jsgIsolate;
+    LimitEnforcer limitEnforcer;
+    mutable TimeoutId::Generator timeoutIdGenerator;
   };
 
   // Compiled & evaluated ES module Worker script bound to a Worker::Isolate.

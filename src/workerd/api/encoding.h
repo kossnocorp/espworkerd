@@ -4,16 +4,23 @@
 
 #pragma once
 
+#include <workerd/util/features-config.h>
+
+#if WORKERD_ENABLE_RUST
 #include "encoding-legacy.h"
+#endif
 #include "encoding-shared.h"
 
 #include <workerd/io/compatibility-date.capnp.h>
 #include <workerd/jsg/jsg.h>
 
+#if WORKERD_ENABLE_ICU
 #include <unicode/ucnv.h>
+#endif
 
 namespace workerd::api {
 
+#if WORKERD_ENABLE_ICU
 // Decoder implementation that uses ICU's built-in conversion APIs.
 // ICU's decoder is fairly comprehensive, covering the full range
 // of encodings required by the Encoding specification.
@@ -53,12 +60,46 @@ class IcuDecoder final: public Decoder {
   bool ignoreBom;
   bool bomSeen;
 };
+#else
+// Compact WHATWG streaming UTF-8 decoder used when ICU is disabled (e.g., ESP32).
+class Utf8Decoder final: public Decoder {
+ public:
+  Utf8Decoder(bool fatal, bool ignoreBom): fatal(fatal), ignoreBom(ignoreBom) {}
+  Utf8Decoder(Utf8Decoder&&) = default;
+  Utf8Decoder& operator=(Utf8Decoder&&) = default;
+
+  Encoding getEncoding() const override {
+    return Encoding::Utf8;
+  }
+
+  kj::Maybe<jsg::JsString> decode(
+      jsg::Lock& js, kj::ArrayPtr<const kj::byte> buffer, bool flush = false) override;
+
+  void reset() override;
+
+ private:
+  bool fatal = false;
+  bool ignoreBom = false;
+  bool bomSeen = false;
+  uint32_t codePoint = 0;
+  uint8_t bytesNeeded = 0;
+  uint8_t bytesSeen = 0;
+  uint8_t lowerBoundary = 0x80;
+  uint8_t upperBoundary = 0xBF;
+};
+#endif
 
 // Implements the TextDecoder interface as prescribed by:
 // https://encoding.spec.whatwg.org/#interface-textdecoder
 class TextDecoder final: public jsg::Object {
  public:
+#if WORKERD_ENABLE_ICU && WORKERD_ENABLE_RUST
   using DecoderImpl = kj::OneOf<LegacyDecoder, IcuDecoder>;
+#elif WORKERD_ENABLE_ICU
+  using DecoderImpl = kj::OneOf<IcuDecoder>;
+#else
+  using DecoderImpl = kj::OneOf<Utf8Decoder>;
+#endif
 
   struct ConstructorOptions {
     bool fatal = false;

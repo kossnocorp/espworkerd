@@ -10,12 +10,22 @@ namespace {
 thread_local IoContext* currentIoContext = nullptr;
 }  // namespace
 
-IoContext::IoContext(CompatibilityFlags::Reader featureFlags, kj::Timer& timer)
+IoContext::IoContext(
+    CompatibilityFlags::Reader featureFlags, kj::Timer& timer, kj::Maybe<LockRunner> lockRunner)
     : featureFlags(featureFlags),
       timer(timer),
+      lockRunner(kj::mv(lockRunner)),
+      ioTasks(*this),
       waitUntilTasks(*this) {}
 
-IoContext::~IoContext() noexcept(false) = default;
+IoContext::~IoContext() noexcept(false) {
+  for (auto& entry: activeTimers) {
+    entry.value->cancelled = true;
+    entry.value->callback = kj::none;
+    entry.value->canceler.cancel("IoContext destroyed");
+  }
+  activeTimers.clear();
+}
 
 IoContext& IoContext::current() {
   KJ_REQUIRE(currentIoContext != nullptr, "No active IoContext on current thread");
@@ -29,8 +39,91 @@ kj::Maybe<IoContext&> IoContext::tryCurrent() {
   return kj::none;
 }
 
+void IoContext::runInJsLock(kj::Function<void(jsg::Lock&)> fn) {
+  auto& runner = KJ_REQUIRE_NONNULL(lockRunner, "IoContext has no JS lock runner configured");
+  Scope scope(*this);
+  runner(kj::mv(fn));
+}
+
+TimeoutId IoContext::setTimeoutImpl(TimeoutId::Generator& generator,
+    bool repeat,
+    int64_t msDelay,
+    jsg::Function<void()> function) {
+  if (msDelay < 0) {
+    msDelay = 0;
+  }
+  TimeoutId id = generator.getNext();
+  auto rawId = static_cast<TimeoutId::ValueType>(id.toNumber());
+  auto entry = kj::refcounted<TimerEntry>(rawId, repeat, msDelay, kj::mv(function));
+  activeTimers.insert(rawId, kj::addRef(*entry));
+  scheduleTimerTick(kj::mv(entry));
+  return id;
+}
+
+void IoContext::clearTimeoutImpl(TimeoutId key) {
+  auto rawId = static_cast<TimeoutId::ValueType>(key.toNumber());
+  KJ_IF_SOME(entry, activeTimers.find(rawId)) {
+    entry->cancelled = true;
+    entry->callback = kj::none;
+    entry->canceler.cancel("Timer cleared");
+    activeTimers.erase(rawId);
+  }
+}
+
+void IoContext::scheduleTimerTick(kj::Own<TimerEntry> entry) {
+  auto delay = entry->msDelay * kj::MILLISECONDS;
+  auto waitPromise = entry->canceler.wrap(timer.afterDelay(delay));
+  auto task = waitPromise
+      .then([this, entry = kj::mv(entry)]() mutable {
+        if (entry->cancelled) {
+          return;
+        }
+        if (!entry->repeat) {
+          activeTimers.erase(entry->id);
+          kj::Maybe<jsg::Function<void()>> fn = kj::mv(entry->callback);
+          entry->callback = kj::none;
+          KJ_IF_SOME(cb, fn) {
+            runInJsLock([cb = kj::mv(cb)](jsg::Lock& js) mutable {
+              try {
+                cb(js);
+              } catch (jsg::JsExceptionThrown&) {
+                auto exc = jsg::quickJsExceptionToKj(js.getContext());
+                KJ_LOG(ERROR, "Timer callback threw JS exception", exc);
+              } catch (kj::Exception& e) {
+                KJ_LOG(ERROR, "Timer callback threw exception", e);
+              }
+            });
+          }
+          return;
+        }
+
+        // Repeating interval: invoke a ref-copied handle, then re-arm if still active.
+        runInJsLock([&entry](jsg::Lock& js) {
+          KJ_IF_SOME(cb, entry->callback) {
+            auto copy = cb.addRef(js);
+            try {
+              copy(js);
+            } catch (jsg::JsExceptionThrown&) {
+              auto exc = jsg::quickJsExceptionToKj(js.getContext());
+              KJ_LOG(ERROR, "Interval callback threw JS exception", exc);
+            } catch (kj::Exception& e) {
+              KJ_LOG(ERROR, "Interval callback threw exception", e);
+            }
+          }
+        });
+
+        if (!entry->cancelled && activeTimers.find(entry->id) != kj::none) {
+          scheduleTimerTick(kj::mv(entry));
+        }
+      })
+      .catch_([](kj::Exception&&) {
+        // Timer was cancelled via clearTimeout/clearInterval or IoContext teardown.
+      });
+  ioTasks.add(kj::mv(task));
+}
+
 void IoContext::taskFailed(kj::Exception&& exception) {
-  KJ_LOG(ERROR, "waitUntil task failed", exception);
+  KJ_LOG(ERROR, "IoContext background task failed", exception);
 }
 
 IoContext::Scope::Scope(IoContext& ctx): prev(currentIoContext) {

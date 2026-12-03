@@ -4,20 +4,33 @@
 
 #include "encoding.h"
 
+#if WORKERD_ENABLE_SIMDUTF
 #include "simdutf.h"
+#endif
+#if !WORKERD_ESP32
 #include "util.h"
+#endif
 
 #include <workerd/io/features.h>
 #include <workerd/jsg/jsg.h>
+#if !WORKERD_ESP32
 #include <workerd/util/autogate.h>
+#endif
 #include <workerd/util/strings.h>
 
+#if WORKERD_ENABLE_ICU
 #include <unicode/ucnv.h>
 #include <unicode/utf8.h>
+#endif
+#if !WORKERD_JS_QUICKJS
 #include <v8.h>
+#endif
 
 #include <kj/array.h>
 #include <kj/string.h>
+#include <kj/vector.h>
+
+#include <limits>
 
 namespace workerd::api {
 
@@ -284,6 +297,7 @@ constexpr int MAX_SIZE_FOR_STACK_ALLOC = 4096;
 
 const TextDecoder::DecodeOptions TextDecoder::DEFAULT_OPTIONS = TextDecoder::DecodeOptions();
 
+#if WORKERD_ENABLE_ICU
 kj::Maybe<IcuDecoder> IcuDecoder::create(Encoding encoding, bool fatal, bool ignoreBom) {
   UErrorCode status = U_ZERO_ERROR;
   // Per the WHATWG encoding spec (section 10.1.1), GBK's decoder is gb18030's decoder.
@@ -428,15 +442,128 @@ void IcuDecoder::reset() {
   bomSeen = false;
   return ucnv_reset(inner.get());
 }
+#else
+void Utf8Decoder::reset() {
+  bomSeen = false;
+  codePoint = 0;
+  bytesNeeded = 0;
+  bytesSeen = 0;
+  lowerBoundary = 0x80;
+  upperBoundary = 0xBF;
+}
+
+kj::Maybe<jsg::JsString> Utf8Decoder::decode(
+    jsg::Lock& js, kj::ArrayPtr<const kj::byte> buffer, bool flush) {
+  kj::Vector<uint16_t> out(buffer.size());
+
+  auto emitCodePoint = [&](uint32_t cp) {
+    if (!bomSeen) {
+      bomSeen = true;
+      if (!ignoreBom && cp == 0xFEFF) {
+        return;
+      }
+    }
+    if (cp <= 0xFFFF) {
+      out.add(static_cast<uint16_t>(cp));
+    } else {
+      cp -= 0x10000;
+      out.add(static_cast<uint16_t>(0xD800 + (cp >> 10)));
+      out.add(static_cast<uint16_t>(0xDC00 + (cp & 0x3FF)));
+    }
+  };
+
+  auto emitError = [&]() -> bool {
+    if (fatal) {
+      reset();
+      return false;
+    }
+    emitCodePoint(0xFFFD);
+    return true;
+  };
+
+  size_t i = 0;
+  while (i < buffer.size()) {
+    uint8_t b = static_cast<uint8_t>(buffer[i]);
+    if (bytesNeeded == 0) {
+      if (b <= 0x7F) {
+        emitCodePoint(b);
+      } else if (b >= 0xC2 && b <= 0xDF) {
+        bytesNeeded = 1;
+        codePoint = b & 0x1F;
+      } else if (b >= 0xE0 && b <= 0xEF) {
+        if (b == 0xE0) lowerBoundary = 0xA0;
+        if (b == 0xED) upperBoundary = 0x9F;
+        bytesNeeded = 2;
+        codePoint = b & 0x0F;
+      } else if (b >= 0xF0 && b <= 0xF4) {
+        if (b == 0xF0) lowerBoundary = 0x90;
+        if (b == 0xF4) upperBoundary = 0x8F;
+        bytesNeeded = 3;
+        codePoint = b & 0x07;
+      } else {
+        if (!emitError()) return kj::none;
+      }
+      ++i;
+      continue;
+    }
+
+    if (b < lowerBoundary || b > upperBoundary) {
+      codePoint = 0;
+      bytesNeeded = 0;
+      bytesSeen = 0;
+      lowerBoundary = 0x80;
+      upperBoundary = 0xBF;
+      // Do not consume `b`; re-process it as a new leading byte.
+      if (!emitError()) return kj::none;
+      continue;
+    }
+
+    lowerBoundary = 0x80;
+    upperBoundary = 0xBF;
+    codePoint = (codePoint << 6) | (b & 0x3F);
+    ++bytesSeen;
+    ++i;
+    if (bytesSeen == bytesNeeded) {
+      uint32_t cp = codePoint;
+      codePoint = 0;
+      bytesNeeded = 0;
+      bytesSeen = 0;
+      emitCodePoint(cp);
+    }
+  }
+
+  if (flush) {
+    if (bytesNeeded != 0) {
+      codePoint = 0;
+      bytesNeeded = 0;
+      bytesSeen = 0;
+      lowerBoundary = 0x80;
+      upperBoundary = 0xBF;
+      if (!emitError()) return kj::none;
+    }
+    reset();
+  }
+
+  return js.str(out.asPtr());
+}
+#endif
 
 Decoder& TextDecoder::getImpl() {
   KJ_SWITCH_ONEOF(decoder) {
+#if WORKERD_ENABLE_RUST
     KJ_CASE_ONEOF(dec, LegacyDecoder) {
       return dec;
     }
+#endif
+#if WORKERD_ENABLE_ICU
     KJ_CASE_ONEOF(dec, IcuDecoder) {
       return dec;
     }
+#else
+    KJ_CASE_ONEOF(dec, Utf8Decoder) {
+      return dec;
+    }
+#endif
   }
   KJ_UNREACHABLE;
 }
@@ -458,6 +585,7 @@ jsg::Ref<TextDecoder> TextDecoder::constructor(jsg::Lock& js,
         errorMessage(label));
   }
 
+#if WORKERD_ENABLE_RUST
   switch (encoding) {
     case Encoding::Big5:
     case Encoding::Euc_Jp:
@@ -480,11 +608,17 @@ jsg::Ref<TextDecoder> TextDecoder::constructor(jsg::Lock& js,
     default:
       break;
   }
+#endif
 
+#if WORKERD_ENABLE_ICU
   return js.alloc<TextDecoder>(
       JSG_REQUIRE_NONNULL(IcuDecoder::create(encoding, options.fatal, options.ignoreBOM),
           RangeError, errorMessage(getEncodingId(encoding))),
       options);
+#else
+  JSG_REQUIRE(encoding == Encoding::Utf8, RangeError, errorMessage(getEncodingId(encoding)));
+  return js.alloc<TextDecoder>(Utf8Decoder(options.fatal, options.ignoreBOM), options);
+#endif
 }
 
 kj::StringPtr TextDecoder::getEncoding() {
@@ -517,12 +651,20 @@ kj::Maybe<jsg::JsString> TextDecoder::decodePtr(
     jsg::Lock& js, kj::ArrayPtr<const kj::byte> buffer, bool flush) {
   midStream = !flush;
   KJ_SWITCH_ONEOF(decoder) {
+#if WORKERD_ENABLE_RUST
     KJ_CASE_ONEOF(dec, LegacyDecoder) {
       return dec.decode(js, buffer, flush);
     }
+#endif
+#if WORKERD_ENABLE_ICU
     KJ_CASE_ONEOF(dec, IcuDecoder) {
       return dec.decode(js, buffer, flush);
     }
+#else
+    KJ_CASE_ONEOF(dec, Utf8Decoder) {
+      return dec.decode(js, buffer, flush);
+    }
+#endif
   }
   KJ_UNREACHABLE;
 }
@@ -530,10 +672,13 @@ kj::Maybe<jsg::JsString> TextDecoder::decodePtr(
 kj::Maybe<kj::Own<jsg::Wrappable>> TextDecoder::snapshotClone() const {
   if (midStream) return kj::none;
   KJ_SWITCH_ONEOF(decoder) {
+#if WORKERD_ENABLE_RUST
     KJ_CASE_ONEOF(dec, LegacyDecoder) {
       return ownAsWrappable(kj::refcounted<TextDecoder>(
           LegacyDecoder(dec.getEncoding(), DecoderFatal(ctorOptions.fatal)), ctorOptions));
     }
+#endif
+#if WORKERD_ENABLE_ICU
     KJ_CASE_ONEOF(dec, IcuDecoder) {
       KJ_IF_SOME(fresh,
           IcuDecoder::create(dec.getEncoding(), ctorOptions.fatal, ctorOptions.ignoreBOM)) {
@@ -541,6 +686,12 @@ kj::Maybe<kj::Own<jsg::Wrappable>> TextDecoder::snapshotClone() const {
       }
       return kj::none;
     }
+#else
+    KJ_CASE_ONEOF(dec, Utf8Decoder) {
+      return ownAsWrappable(kj::refcounted<TextDecoder>(
+          Utf8Decoder(ctorOptions.fatal, ctorOptions.ignoreBOM), ctorOptions));
+    }
+#endif
   }
   KJ_UNREACHABLE;
 }
@@ -552,6 +703,7 @@ jsg::Ref<TextEncoder> TextEncoder::constructor(jsg::Lock& js) {
   return js.alloc<TextEncoder>();
 }
 
+#if WORKERD_ENABLE_SIMDUTF && !WORKERD_JS_QUICKJS
 namespace {
 
 jsg::JsUint8Array encodeUtf8WithV8(jsg::Lock& js, jsg::JsString str) {
@@ -745,5 +897,119 @@ TextEncoder::EncodeIntoResult TextEncoder::encodeInto(
     .written = static_cast<WInt>(written),
   };
 }
+#else
+namespace {
+
+struct EncodedPrefix {
+  size_t read;
+  size_t written;
+};
+
+// Encodes UTF-16 code units into UTF-8 bytes, replacing unpaired surrogates with U+FFFD.
+// Stops before overflowing `output` if `bounded` is true.
+EncodedPrefix encodeUtf16ToUtf8(
+    const uint16_t* u16, size_t len, kj::ArrayPtr<uint8_t> output) {
+  size_t read = 0;
+  size_t written = 0;
+  while (read < len) {
+    uint32_t unit = u16[read];
+    uint32_t cp = unit;
+    size_t unitsConsumed = 1;
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+      if (read + 1 < len && u16[read + 1] >= 0xDC00 && u16[read + 1] <= 0xDFFF) {
+        cp = 0x10000 + (((unit - 0xD800) << 10) | (u16[read + 1] - 0xDC00));
+        unitsConsumed = 2;
+      } else {
+        cp = 0xFFFD;
+      }
+    } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+      cp = 0xFFFD;
+    }
+
+    size_t needed = (cp <= 0x7F) ? 1 : (cp <= 0x7FF) ? 2 : (cp <= 0xFFFF) ? 3 : 4;
+    if (written + needed > output.size()) {
+      break;
+    }
+    if (needed == 1) {
+      output[written++] = static_cast<uint8_t>(cp);
+    } else if (needed == 2) {
+      output[written++] = static_cast<uint8_t>(0xC0 | (cp >> 6));
+      output[written++] = static_cast<uint8_t>(0x80 | (cp & 0x3F));
+    } else if (needed == 3) {
+      output[written++] = static_cast<uint8_t>(0xE0 | (cp >> 12));
+      output[written++] = static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F));
+      output[written++] = static_cast<uint8_t>(0x80 | (cp & 0x3F));
+    } else {
+      output[written++] = static_cast<uint8_t>(0xF0 | (cp >> 18));
+      output[written++] = static_cast<uint8_t>(0x80 | ((cp >> 12) & 0x3F));
+      output[written++] = static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F));
+      output[written++] = static_cast<uint8_t>(0x80 | (cp & 0x3F));
+    }
+    read += unitsConsumed;
+  }
+  return {read, written};
+}
+
+size_t utf8LengthFromUtf16(const uint16_t* u16, size_t len) {
+  size_t total = 0;
+  for (size_t i = 0; i < len; ++i) {
+    uint32_t unit = u16[i];
+    if (unit <= 0x7F) {
+      total += 1;
+    } else if (unit <= 0x7FF) {
+      total += 2;
+    } else if (unit >= 0xD800 && unit <= 0xDBFF) {
+      if (i + 1 < len && u16[i + 1] >= 0xDC00 && u16[i + 1] <= 0xDFFF) {
+        total += 4;
+        ++i;
+      } else {
+        total += 3;  // U+FFFD
+      }
+    } else {
+      total += 3;
+    }
+  }
+  return total;
+}
+
+}  // namespace
+
+jsg::JsUint8Array encodeUtf8Chunk(jsg::Lock& js, jsg::JsString str) {
+  JSContext* ctx = js.getContext();
+  size_t len = 0;
+  const uint16_t* u16 = JS_ToCStringLenUTF16(ctx, &len, str.raw());
+  if (u16 == nullptr) {
+    throw jsg::JsExceptionThrown();
+  }
+  size_t utf8Len = utf8LengthFromUtf16(u16, len);
+  auto view = jsg::JsUint8Array::create(js, utf8Len);
+  if (utf8Len > 0) {
+    encodeUtf16ToUtf8(u16, len, view.asArrayPtr<uint8_t>());
+  }
+  JS_FreeCStringUTF16(ctx, u16);
+  return view;
+}
+
+jsg::JsUint8Array TextEncoder::encode(jsg::Lock& js, jsg::Optional<jsg::JsString> input) {
+  auto str = input.orDefault(js.str());
+  return encodeUtf8Chunk(js, kj::mv(str));
+}
+
+TextEncoder::EncodeIntoResult TextEncoder::encodeInto(
+    jsg::Lock& js, jsg::JsString input, jsg::JsUint8Array buffer) {
+  JSContext* ctx = js.getContext();
+  size_t len = 0;
+  const uint16_t* u16 = JS_ToCStringLenUTF16(ctx, &len, input.raw());
+  if (u16 == nullptr) {
+    throw jsg::JsExceptionThrown();
+  }
+  auto encoded = encodeUtf16ToUtf8(u16, len, buffer.asArrayPtr<uint8_t>());
+  JS_FreeCStringUTF16(ctx, u16);
+  return TextEncoder::EncodeIntoResult{
+    .read = static_cast<int>(encoded.read),
+    .written = static_cast<int>(encoded.written),
+  };
+}
+#endif
 
 }  // namespace workerd::api

@@ -28,6 +28,10 @@ ccache = "latest"
 [bootstrap.packages]
 # macOS (Homebrew)
 "brew:dfu-util" = { os = "macos" }
+# Runtime libraries linked by Espressif's QEMU binaries.
+"brew:pixman" = { os = "macos" }
+"brew:libgcrypt" = { os = "macos" }
+"brew:sdl2-compat" = { os = "macos" }
 
 # Debian / Ubuntu (apt)
 "apt:dfu-util" = { os = "linux" }
@@ -62,13 +66,7 @@ else
   echo "ESP-IDF toolchains already installed in ${IDF_TOOLS_PATH}."
 fi
 
-if [ ! -d "${IDF_TOOLS_PATH}/tools/qemu-xtensa" ] \
-  || [ ! -d "${IDF_TOOLS_PATH}/tools/qemu-riscv32" ]; then
-  echo "Installing Espressif QEMU (qemu-xtensa, qemu-riscv32)..."
-  python3 "${IDF_PATH}/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
-else
-  echo "Espressif QEMU already installed."
-fi
+python3 "${IDF_PATH}/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
 
 ./esp32/fetch-deps.sh
 '''
